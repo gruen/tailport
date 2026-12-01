@@ -171,7 +171,7 @@ func atoiOK(s string) (int, bool) {
 
 // AssetName is the release asset filename for a given GOOS/GOARCH, matching the
 // names build.yml publishes and install.sh downloads (e.g. tailport-linux-amd64,
-// tailport-darwin-arm64). There is no extension on any target.
+// tailport-darwin-arm64, tailport-darwin-amd64). There is no extension on any target.
 func AssetName(goos, goarch string) string {
 	return fmt.Sprintf("tailport-%s-%s", goos, goarch)
 }

@@ -305,7 +305,14 @@ contract. The short version:
 - Release-artifact targets (broader than the fleet): `build.yml` also
   builds `linux/arm64` purely so the AUR `tailport-bin` package can offer
   an `aarch64` binary (jtpx). It is a distribution artifact, not a deployed
-  fleet node — don't add it to `install.sh`'s fleet list.
+  fleet node. `install.sh` has no fleet list: it serves every built target
+  through its `uname` mapping, so a new matrix target needs no install.sh edit
+  (beyond any arch-detection quirk like Rosetta).
+- `darwin/amd64` (Intel Mac) is likewise an owner-approved distribution
+  target (2026-12-01, kata srwm), built so the `install.sh` one-liner and
+  `tailport update` work on Intel Macs. Not a fleet node. The README's
+  platform list is pinned to `build.yml`'s matrix by
+  `TestReadmePlatformsMatchBuildMatrix`.
 - Zero non-Go RUNTIME dependencies in the shipped binary. It shells out
   to `tailscale`, and to `ss` (Linux) / `lsof` (macOS) for port discovery
   — nothing else *required*. Don't add a dependency on `yq`, `gum`, `fzf`,

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 )
 
 // packagingField returns the first capture group of re over the file at
@@ -59,5 +61,73 @@ func TestPackagingDescriptionsAgree(t *testing.T) {
 	}
 	if strings.HasSuffix(brew, ".") {
 		t.Errorf("brew desc must not end with a period (brew audit): %q", brew)
+	}
+}
+
+// TestReadmePlatformsMatchBuildMatrix pins the README's "Supported platforms"
+// list (bullets of the form "- `goos/goarch` — ...", inside the Install
+// section) to build.yml's build matrix, so a release target can't be added or
+// dropped without the README saying so (kata srwm; "Docs stay honest").
+func TestReadmePlatformsMatchBuildMatrix(t *testing.T) {
+	wf, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "build.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Jobs struct {
+			Build struct {
+				Strategy struct {
+					Matrix struct {
+						Include []struct {
+							GOOS   string `yaml:"goos"`
+							GOARCH string `yaml:"goarch"`
+						} `yaml:"include"`
+					} `yaml:"matrix"`
+				} `yaml:"strategy"`
+			} `yaml:"build"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(wf, &doc); err != nil {
+		t.Fatalf("parse build.yml: %v", err)
+	}
+	matrix := map[string]bool{}
+	for _, e := range doc.Jobs.Build.Strategy.Matrix.Include {
+		matrix[e.GOOS+"/"+e.GOARCH] = true
+	}
+	if len(matrix) == 0 {
+		t.Fatal("parsed no targets from build.yml jobs.build.strategy.matrix.include")
+	}
+
+	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(readme)
+	start := strings.Index(s, "\n## Install\n")
+	if start < 0 {
+		t.Fatal("README has no '## Install' section")
+	}
+	sec := s[start+1:]
+	if end := strings.Index(sec[len("## Install"):], "\n## "); end >= 0 {
+		sec = sec[:len("## Install")+end]
+	}
+	bullet := regexp.MustCompile("(?m)^- `([a-z0-9]+/[a-z0-9]+)`")
+	documented := map[string]bool{}
+	for _, m := range bullet.FindAllStringSubmatch(sec, -1) {
+		documented[m[1]] = true
+	}
+	if len(documented) == 0 {
+		t.Fatal("parsed no platforms from the README Install section's '- `goos/goarch`' bullets -- the list moved or its format changed; update this test")
+	}
+
+	for target := range matrix {
+		if !documented[target] {
+			t.Errorf("build.yml builds %s but the README Install platform list doesn't mention it -- doc drift", target)
+		}
+	}
+	for target := range documented {
+		if !matrix[target] {
+			t.Errorf("README lists %s as a supported platform but build.yml's matrix doesn't build it -- doc drift", target)
+		}
 	}
 }

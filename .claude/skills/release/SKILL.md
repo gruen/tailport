@@ -223,7 +223,7 @@ published one. `AGENTS.md` requires explicit authorization for that exact
 action, and the confirm you just took was for a tag, not a rewrite.
 
 **7. Watch the build.** The pushed tag triggers `.github/workflows/build.yml`:
-three matrix targets (linux/amd64, linux/arm64, darwin/arm64), each with a
+four matrix targets (linux/amd64, linux/arm64, darwin/arm64, darwin/amd64), each with a
 `.sha256`, then a release job. Version comes from ldflags — no source edit,
 and the leading `v` is stripped so `--version` matches the AUR `pkgver`.
 
@@ -247,7 +247,7 @@ Full release, never draft or prerelease. `install.sh`'s default path resolves
 **9. Verify through the published artifact.** Not a local build. The point is
 proving that what published is what users get.
 
-- `gh release view vX.Y.Z` — six assets (3 binaries + 3 `.sha256`), notes
+- `gh release view vX.Y.Z` — eight assets (4 binaries + 4 `.sha256`), notes
   non-empty, `draft: false`, `prerelease: false`.
 - Download from the `latest` alias and check the hash against the published
   `.sha256`. Read just the hash and compare, the way `install.sh` does — it
@@ -259,7 +259,7 @@ proving that what published is what users get.
   the downloaded binary — detached `tmux`, `send-keys`, `capture-pane` — and
   you cite what you *saw*, not that it built.
 
-Be honest about what you couldn't reach. darwin/arm64 can't be driven from a
+Be honest about what you couldn't reach. darwin/arm64 and darwin/amd64 can't be driven from a
 Linux host; say that plainly rather than implying coverage you don't have.
 
 **10. Close the ticket.**

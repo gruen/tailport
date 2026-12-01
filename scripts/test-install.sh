@@ -427,6 +427,72 @@ assert_installed "$HH/.local/bin/tailport" tailport-v0.1.0
 assert_bak_matches "$HH/.local/bin/tailport.bak" "$old_h" ".bak holds pre-upgrade no-version binary"
 assert_out_contains "unknown" "notes that installed version is unknown"
 
+echo "== platform detection: asset requested per uname/sysctl (srwm) =="
+# uname and sysctl are stubbed on PATH so every OS/arch combination can be
+# exercised from any host; curl is real, against a file:// tree holding one
+# self-identifying binary per release target.
+STUB="$WORKDIR/stubbin"
+mkdir -p "$STUB"
+cat >"$STUB/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+-s) echo "$FAKE_OS" ;;
+-m) echo "$FAKE_ARCH" ;;
+*) echo "$FAKE_OS" ;;
+esac
+EOF
+cat >"$STUB/sysctl" <<'EOF'
+#!/bin/sh
+# Only sysctl.proc_translated is asked for. FAKE_TRANSLATED unset == the sysctl
+# does not exist (Intel Mac / older macOS), which fails like the real one.
+if [ -n "${FAKE_TRANSLATED+x}" ]; then echo "$FAKE_TRANSLATED"; else exit 1; fi
+EOF
+chmod +x "$STUB/uname" "$STUB/sysctl"
+
+ALLT="$WORKDIR/all-targets"
+REAL_ASSET="$ASSET"
+for t in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+	ASSET="tailport-$t"
+	build_mock "$ALLT" latest "" "$ASSET" 0.3.8
+done
+ASSET="$REAL_ASSET"
+
+# check_platform <os> <uname -m> <want-asset> <label> [translated-value]
+check_platform() {
+	cp_os="$1"
+	cp_arch="$2"
+	cp_want="$3"
+	cp_label="$4"
+	cp_home="$WORKDIR/home-plat-$cp_label"
+	mkdir -p "$cp_home"
+	if [ "$#" -ge 5 ]; then
+		capture_install sh "$ALLT" "HOME=$cp_home" "PATH=$STUB:$PATH" "FAKE_OS=$cp_os" "FAKE_ARCH=$cp_arch" "FAKE_TRANSLATED=$5"
+	else
+		capture_install sh "$ALLT" "HOME=$cp_home" "PATH=$STUB:$PATH" "FAKE_OS=$cp_os" "FAKE_ARCH=$cp_arch"
+	fi
+	assert_rc_zero "$cp_label: install exit 0"
+	assert_installed "$cp_home/.local/bin/tailport" "$cp_want"
+}
+check_platform Linux x86_64 tailport-linux-amd64 linux-x86_64
+check_platform Linux aarch64 tailport-linux-arm64 linux-aarch64
+check_platform Darwin arm64 tailport-darwin-arm64 darwin-arm64
+check_platform Darwin x86_64 tailport-darwin-amd64 darwin-x86_64-intel
+check_platform Darwin x86_64 tailport-darwin-amd64 darwin-x86_64-translated0 0
+check_platform Darwin x86_64 tailport-darwin-arm64 darwin-x86_64-rosetta 1
+# proc_translated must only matter on Darwin's x86_64 branch.
+check_platform Linux x86_64 tailport-linux-amd64 linux-ignores-translated 1
+
+echo "== missing asset: clear error naming the platform and release =="
+HM="$WORKDIR/home-missing"
+mkdir -p "$HM"
+capture_install sh "$GOOD" "HOME=$HM" "PATH=$STUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64"
+assert_rc_nonzero "missing asset exits nonzero"
+assert_out_contains "no tailport build for darwin/amd64 in the latest release" "missing asset names platform + latest"
+capture_install sh "$GOOD" "HOME=$HM" "PATH=$STUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64" "TAILPORT_VERSION=v0.0.1"
+assert_rc_nonzero "missing pinned asset exits nonzero"
+assert_out_contains "no tailport build for darwin/amd64 in v0.0.1" "missing asset names platform + pinned version"
+if [ ! -e "$HM/.local/bin/tailport" ]; then pass "nothing installed on missing asset"; else fail "dest created on missing asset"; fi
+
 echo
 echo "================ SUMMARY ================"
 if [ "$FAILED" -eq 0 ]; then

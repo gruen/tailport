@@ -19,12 +19,11 @@ publishing is copying this file to `Formula/tailport.rb` there and pushing (see
 - **A personal tap, not homebrew-core.** homebrew-core carries notability and
   ongoing-maintenance bars that buy nothing at this stage. A tap is publishable
   today and the formula is portable to core later without change.
-- **A source build, not a prebuilt-binary formula.** `build.yml` produces
-  `darwin/arm64` but **no `darwin/amd64`**, so a prebuilt formula would leave
-  Intel Macs unserved until the CI matrix grew a target. Building from source
-  sidesteps that: Homebrew compiles natively on whatever the user has.
-  Revisit only if `brew install` build times become a real complaint — the fix
-  is adding `darwin/amd64` to `build.yml` first, not working around it here.
+- **A source build, not a prebuilt-binary formula.** `build.yml` now produces both
+  `darwin/arm64` and `darwin/amd64` (srwm), but a source build still compiles
+  natively on whatever the user has (including Linuxbrew) and needs no
+  per-arch url/sha256 rows in the formula. Revisit only if `brew install`
+  build times become a real complaint.
 
 ## Why the formula stamps the version explicitly
 

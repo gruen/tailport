@@ -87,6 +87,7 @@ func TestAssetName(t *testing.T) {
 		{"linux", "amd64", "tailport-linux-amd64"},
 		{"linux", "arm64", "tailport-linux-arm64"},
 		{"darwin", "arm64", "tailport-darwin-arm64"},
+		{"darwin", "amd64", "tailport-darwin-amd64"},
 	}
 	for _, c := range cases {
 		if got := AssetName(c.goos, c.goarch); got != c.want {

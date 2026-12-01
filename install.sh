@@ -49,6 +49,16 @@ case "$arch" in
 		;;
 esac
 
+# Rosetta: an x86_64 shell on an Apple Silicon Mac (e.g. a terminal launched
+# under Rosetta) reports `uname -m` = x86_64, but the hardware is arm64 and the
+# native build is the right one. sysctl.proc_translated is 1 only for a
+# translated process; on Intel Macs it prints 0 or errors, hence the fallback.
+if [ "$goos" = "darwin" ] && [ "$goarch" = "amd64" ]; then
+	if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+		goarch="arm64"
+	fi
+fi
+
 asset="tailport-${goos}-${goarch}"
 
 # TAILPORT_VERSION pins a release; accepts "0.1.1" or "v0.1.1". Unset/empty
@@ -78,8 +88,22 @@ if [ -z "$version" ]; then
 else
 	echo "tailport: downloading ${asset} (v${version})..." >&2
 fi
-curl -fsSL "$url" -o "$tmp_bin"
-curl -fsSL "$sha_url" -o "$tmp_sha"
+# A failed download is almost always "no such asset": a release that predates
+# this OS/arch, or a typo'd TAILPORT_VERSION. Say so instead of leaving a bare
+# curl error.
+if [ -z "$version" ]; then
+	rel_desc="the latest release"
+else
+	rel_desc="v${version}"
+fi
+fetch() {
+	if ! curl -fsSL "$1" -o "$2"; then
+		echo "tailport: no tailport build for ${goos}/${goarch} in ${rel_desc} (could not download $1)" >&2
+		exit 1
+	fi
+}
+fetch "$url" "$tmp_bin"
+fetch "$sha_url" "$tmp_sha"
 
 # The .sha256 file is "<hash>  <asset-name>" (sha256sum's GNU format). Read
 # just the hash rather than using `sha256sum -c`, since the recorded filename

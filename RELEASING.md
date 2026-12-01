@@ -41,8 +41,8 @@ git push origin vX.Y.Z
 
 Pushing a `v*` tag triggers `.github/workflows/build.yml`, which:
 
-- Builds the three release matrix targets: **linux/amd64**, **linux/arm64**,
-  **darwin/arm64**.
+- Builds the four release matrix targets: **linux/amd64**, **linux/arm64**,
+  **darwin/arm64**, **darwin/amd64**.
 - Injects the version via ldflags (`-X main.version=${GITHUB_REF_NAME#v}`) —
   no source edit needed; `cmd/tailport/main.go` just declares
   `var version = "dev"` as the default.

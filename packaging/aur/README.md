@@ -24,10 +24,11 @@ publishing is copying `PKGBUILD` + `.SRCINFO` into each and pushing (see
   which is what both PKGBUILDs do. (A plain `go build` reports `dev`; a
   `go install` recovers the version from the embedded module info. Neither
   path applies to packaging — the PKGBUILDs always stamp explicitly.)
-- `.github/workflows/build.yml` builds **linux/amd64, linux/arm64, darwin/arm64**
+- `.github/workflows/build.yml` builds **linux/amd64, linux/arm64, darwin/arm64, darwin/amd64**
   on a `v*` tag, injects the version, writes a `.sha256` next to each binary,
   and attaches everything to the GitHub release. (linux/arm64 exists purely to
-  feed `tailport-bin`'s aarch64 — a release artifact, not a fleet node.)
+  feed `tailport-bin`'s aarch64 — a release artifact, not a fleet node; the
+  darwin targets are not used by the AUR packages.)
 - Both PKGBUILDs + `.SRCINFO` (generated with `makepkg --printsrcinfo`), with
   real digests. **Currently at 0.1.5.**
 

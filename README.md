@@ -19,10 +19,12 @@ per-port, confirmed opt-in, and they can run side by side on one port — see
 
 ## Quickstart
 
-1. **Install it** ([all options below](#install)):
+1. **Install it** — one command, no root, no toolchain
+   ([all options below](#install)):
    ```sh
-   brew install gruen/tap/tailport
+   curl -fsSL https://raw.githubusercontent.com/gruen/tailport/main/install.sh | sh
    ```
+   Prefer Homebrew? `brew install gruen/tap/tailport` works too.
 2. **Let tailport call `tailscale serve` without root** — a one-time grant:
    ```sh
    sudo tailscale set --operator=$(whoami)
@@ -48,11 +50,44 @@ per-port, confirmed opt-in, and they can run side by side on one port — see
   so tailport can toggle `serve` without root.
 - Linux (uses `ss` for port discovery) or macOS (uses `lsof`). Other platforms
   aren't supported.
-- Prebuilt release binaries are published for `linux/amd64`, `linux/arm64`,
-  and `darwin/arm64`. Other OS/architecture combinations require building from
-  source with `go install`.
+- Prebuilt release binaries are published for Linux and macOS on both x86_64
+  and arm64 (see [Install](#install)). Other OS/architecture combinations
+  require building from source with `go install`.
 
 ## Install
+
+**Supported platforms** (prebuilt binaries, one per release target):
+
+- `linux/amd64` — Linux, x86_64
+- `linux/arm64` — Linux, arm64
+- `darwin/arm64` — macOS, Apple Silicon
+- `darwin/amd64` — macOS, Intel
+
+**The one-liner** is the quickest route on any of them. It needs no root and no
+Go toolchain, works on any Linux (immutable distros included) and on macOS, and
+installs to `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gruen/tailport/main/install.sh | sh
+```
+
+(Or run `./install.sh` from a clone.) The script detects your OS and
+architecture, downloads the matching binary from the latest release, verifies
+it against the release's published `sha256` checksum, and installs it to
+`~/.local/bin/tailport`. An Intel-built shell running under Rosetta on an Apple
+Silicon Mac gets the native arm64 build. Override the destination with
+`TAILPORT_INSTALL_DIR`, or pin a release with `TAILPORT_VERSION` (e.g.
+`TAILPORT_VERSION=0.1.1`; a leading `v` is accepted) instead of taking the
+latest.
+
+Alternatives:
+
+**On macOS or Linux**, from the [Homebrew](https://brew.sh) tap. It builds from
+source, so it works on Apple Silicon and Intel Macs alike, and on Linuxbrew:
+
+```sh
+brew install gruen/tap/tailport
+```
 
 **On Arch Linux**, from the AUR.
 [`tailport`](https://aur.archlinux.org/packages/tailport) builds from source;
@@ -65,40 +100,11 @@ paru -S tailport        # or: yay -S tailport
 paru -S tailport-bin    # prebuilt
 ```
 
-**On macOS or Linux**, from the [Homebrew](https://brew.sh) tap. It builds from
-source, so it works on Apple Silicon and Intel Macs alike, and on Linuxbrew:
-
-```sh
-brew install gruen/tap/tailport
-```
-
 **With Go installed**, for any supported OS/arch:
 
 ```sh
 go install github.com/gruen/tailport/cmd/tailport@latest
 ```
-
-**Without Go**, on Linux (`amd64`/`arm64`) or macOS (`arm64`), fetch a prebuilt
-binary from this repo's
-[GitHub Releases](https://github.com/gruen/tailport/releases) with the bundled
-install script — either after cloning:
-
-```sh
-./install.sh
-```
-
-or directly:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/gruen/tailport/main/install.sh | sh
-```
-
-The script detects your OS and architecture, downloads the matching binary from
-the latest release, verifies it against the release's published `sha256`
-checksum, and installs it to `~/.local/bin/tailport`. Override the destination
-with `TAILPORT_INSTALL_DIR`, or pin a release with `TAILPORT_VERSION` (e.g.
-`TAILPORT_VERSION=0.1.1`; a leading `v` is accepted) instead of taking the
-latest.
 
 Re-running the script is version-aware and safe to script into a cron job or
 dotfiles bootstrap:
