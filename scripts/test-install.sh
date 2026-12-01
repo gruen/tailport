@@ -503,6 +503,7 @@ while [ "$#" -gt 0 ]; do
 	esac
 	shift
 done
+[ -n "${FAKE_CURL_LOG:-}" ] && echo "$url" >>"$FAKE_CURL_LOG"
 case "$url" in
 *.sha256) code="${FAKE_SHA_CODE:-200}"; rc="${FAKE_SHA_RC:-0}" ;;
 *) code="${FAKE_BIN_CODE:-200}"; rc="${FAKE_BIN_RC:-0}" ;;
@@ -512,9 +513,15 @@ if [ "$rc" -ne 0 ]; then
 	exit "$rc"
 fi
 if [ "$code" = 200 ]; then
-	cp "${url#file://}" "$out"
+	# A 200 must be backed by a real fixture file; never fake success.
+	cp "${url#file://}" "$out" || exit 1
 fi
 [ -n "$wfmt" ] && printf '%s' "$code"
+# FAKE_CURL_FAIL=1 mimics --fail in ~/.curlrc: status still printed, exit 22.
+if [ "$code" != 200 ] && [ -n "${FAKE_CURL_FAIL:-}" ]; then
+	echo "curl: (22) The requested URL returned error: $code" >&2
+	exit 22
+fi
 exit 0
 EOF
 chmod +x "$CSTUB/curl"
@@ -528,15 +535,20 @@ for t in linux-amd64 linux-arm64 darwin-arm64; do
 done
 ASSET="$REAL_ASSET"
 
-# check_dlfail <label> <want-substring> <must-not-contain> [extra env...]
+# check_dlfail <fixture> <label> <want-substring> <must-not-contain> [extra env...]
+# Every request the stub sees is logged, so a case can prove how far the
+# installer got.
 check_dlfail() {
-	df_label="$1"
-	df_want="$2"
-	df_not="$3"
-	shift 3
+	df_fix="$1"
+	df_label="$2"
+	df_want="$3"
+	df_not="$4"
+	shift 4
 	df_home="$WORKDIR/home-dl-$df_label"
+	DF_LOG="$WORKDIR/curl-$df_label.log"
+	: >"$DF_LOG"
 	mkdir -p "$df_home"
-	capture_install sh "$NOAMD" "HOME=$df_home" "PATH=$CSTUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64" "$@"
+	capture_install sh "$df_fix" "HOME=$df_home" "PATH=$CSTUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64" "FAKE_CURL_LOG=$DF_LOG" "$@"
 	assert_rc_nonzero "$df_label: exits nonzero"
 	assert_out_contains "$df_want" "$df_label: message"
 	case "$OUT" in
@@ -545,13 +557,34 @@ check_dlfail() {
 	esac
 	if [ ! -e "$df_home/.local/bin/tailport" ]; then pass "$df_label: nothing installed"; else fail "$df_label: dest created"; fi
 }
-check_dlfail 404-latest "no tailport build for darwin/amd64 in the latest release" "checksum" FAKE_BIN_CODE=404
-check_dlfail 404-pinned "no tailport build for darwin/amd64 in v0.0.1" "checksum" FAKE_BIN_CODE=404 TAILPORT_VERSION=v0.0.1
-check_dlfail bin-500 "binary download for darwin/amd64 (the latest release) failed with HTTP 500" "no tailport build" FAKE_BIN_CODE=500
-check_dlfail bin-transport "binary download for darwin/amd64 (the latest release) failed (curl exit 6)" "no tailport build" FAKE_BIN_RC=6
+check_dlfail "$NOAMD" 404-latest "no tailport build for darwin/amd64 in the latest release" "checksum" FAKE_BIN_CODE=404
+check_dlfail "$NOAMD" 404-pinned "no tailport build for darwin/amd64 in v0.0.1" "checksum" FAKE_BIN_CODE=404 TAILPORT_VERSION=v0.0.1
+# ~/.curlrc with --fail: 404 AND exit 22 must still be the missing-build message.
+check_dlfail "$NOAMD" 404-curlrc-fail "no tailport build for darwin/amd64 in the latest release" "curl exit" FAKE_BIN_CODE=404 FAKE_CURL_FAIL=1
+check_dlfail "$NOAMD" bin-500 "binary download for darwin/amd64 (the latest release) failed with HTTP 500" "no tailport build" FAKE_BIN_CODE=500
+check_dlfail "$NOAMD" bin-500-curlrc-fail "binary download for darwin/amd64 (the latest release) failed with HTTP 500" "curl exit" FAKE_BIN_CODE=500 FAKE_CURL_FAIL=1
+check_dlfail "$NOAMD" bin-transport "binary download for darwin/amd64 (the latest release) failed (curl exit 6)" "no tailport build" FAKE_BIN_RC=6
 assert_out_contains "Could not resolve host: fake" "bin-transport: curl's own diagnostic preserved"
-check_dlfail sha-404 "checksum download for darwin/amd64 (the latest release) failed with HTTP 404" "no tailport build" FAKE_SHA_CODE=404
-check_dlfail sha-transport "checksum download for darwin/amd64 (v0.0.1) failed (curl exit 6)" "no tailport build" FAKE_SHA_RC=6 TAILPORT_VERSION=v0.0.1
+# Checksum failures: ALLT HAS the darwin/amd64 binary, so the binary download
+# succeeds and the installer really reaches the checksum fetch. Assert both
+# requests happened.
+assert_dl_reached_checksum() {
+	if grep -q 'darwin-amd64$' "$DF_LOG" && grep -q 'darwin-amd64.sha256$' "$DF_LOG"; then
+		pass "$1: binary downloaded, then checksum requested"
+	else
+		fail "$1: did not reach the checksum step -- stub log: $(cat "$DF_LOG")"
+	fi
+}
+check_dlfail "$ALLT" sha-404 "checksum download for darwin/amd64 (the latest release) failed with HTTP 404" "no tailport build" FAKE_SHA_CODE=404
+assert_dl_reached_checksum sha-404
+check_dlfail "$ALLT" sha-404-curlrc-fail "checksum download for darwin/amd64 (the latest release) failed with HTTP 404" "curl exit" FAKE_SHA_CODE=404 FAKE_CURL_FAIL=1
+assert_dl_reached_checksum sha-404-curlrc-fail
+# The pinned release URL needs its own copy of the binary.
+ASSET="tailport-darwin-amd64"
+build_mock "$ALLT" pinned 0.0.1 "$ASSET" 0.0.1
+ASSET="$REAL_ASSET"
+check_dlfail "$ALLT" sha-transport "checksum download for darwin/amd64 (v0.0.1) failed (curl exit 6)" "no tailport build" FAKE_SHA_RC=6 TAILPORT_VERSION=v0.0.1
+assert_dl_reached_checksum sha-transport
 # And the same stub with everything 200 still installs (stub fidelity check).
 HS="$WORKDIR/home-dl-ok"
 mkdir -p "$HS"

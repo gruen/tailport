@@ -102,6 +102,14 @@ fetch() {
 	f_what="$1"
 	f_rc=0
 	f_code="$(curl -sSL -o "$3" -w '%{http_code}' "$2")" || f_rc=$?
+	# curl exits 22 with the status still printed when the user's curl config
+	# turns on --fail (e.g. ~/.curlrc); classify that by status like any other
+	# response. Every other nonzero exit is a transport failure.
+	if [ "$f_rc" -eq 22 ]; then
+		case "$f_code" in
+		[1-5][0-9][0-9]) f_rc=0 ;;
+		esac
+	fi
 	if [ "$f_rc" -ne 0 ]; then
 		echo "tailport: ${f_what} download for ${goos}/${goarch} (${rel_desc}) failed (curl exit ${f_rc}): $2" >&2
 		exit 1
