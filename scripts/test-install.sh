@@ -31,7 +31,7 @@ fail() {
 }
 
 WORKDIR="$(mktemp -d)"
-# shellcheck disable=SC2317  # invoked indirectly via the EXIT/INT/TERM trap below
+# shellcheck disable=SC2317,SC2329  # invoked indirectly via the EXIT/INT/TERM trap below (newer shellcheck reports this as SC2329)
 cleanup() {
 	if [ "$KEEP_TMP" = "1" ]; then
 		echo "KEEP_TMP=1: leaving $WORKDIR in place" >&2
