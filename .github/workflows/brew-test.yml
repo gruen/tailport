@@ -59,9 +59,11 @@ jobs:
           cp packaging/brew/tailport.rb "$(brew --repository gruen/tap)/Formula/tailport.rb"
 
       - name: brew install --build-from-source
-        # The formula is a source build by design (s3wn): build.yml publishes no
-        # darwin/amd64, so a prebuilt formula would strand Intel Macs. Force the
-        # source path explicitly -- there is no bottle, but be unambiguous.
+        # The formula is a source build by design (s3wn): it compiles natively
+        # on whatever the user has (Apple Silicon, Intel, Linuxbrew) without
+        # per-arch url/sha256 rows to keep in step with build.yml's matrix.
+        # Force the source path explicitly -- there is no bottle, but be
+        # unambiguous.
         run: brew install --build-from-source --verbose gruen/tap/tailport
 
       - name: brew test

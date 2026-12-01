@@ -117,8 +117,10 @@ detailed logic.
 ## 7. Platform coverage note
 
 The build matrix in `build.yml` is the source of truth for what gets
-published. Combos it doesn't cover — e.g. `darwin/amd64` (Intel Macs) —
-have no release asset; those users fall back to `go install
+published (currently linux/amd64, linux/arm64, darwin/arm64 and
+darwin/amd64, pinned to the README's platform list by
+`TestReadmePlatformsMatchBuildMatrix`). Combos it doesn't cover have no
+release asset; those users fall back to `go install
 github.com/gruen/tailport/cmd/tailport@latest` (README's Install section
 already documents this).
 

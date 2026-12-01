@@ -24,7 +24,10 @@ per-port, confirmed opt-in, and they can run side by side on one port — see
    ```sh
    curl -fsSL https://raw.githubusercontent.com/gruen/tailport/main/install.sh | sh
    ```
-   Prefer Homebrew? `brew install gruen/tap/tailport` works too.
+   The script installs to `~/.local/bin`; if that isn't on your `PATH`, run
+   `export PATH="$HOME/.local/bin:$PATH"` (or call `~/.local/bin/tailport`
+   directly) before step 3. Prefer Homebrew? `brew install gruen/tap/tailport`
+   puts `tailport` on your `PATH` already.
 2. **Let tailport call `tailscale serve` without root** — a one-time grant:
    ```sh
    sudo tailscale set --operator=$(whoami)

@@ -88,22 +88,38 @@ if [ -z "$version" ]; then
 else
 	echo "tailport: downloading ${asset} (v${version})..." >&2
 fi
-# A failed download is almost always "no such asset": a release that predates
-# this OS/arch, or a typo'd TAILPORT_VERSION. Say so instead of leaving a bare
-# curl error.
+# A failed download gets an honest message. Only a 404 on the BINARY means "no
+# such build" (a release that predates this OS/arch, or a typo'd
+# TAILPORT_VERSION); anything else says which file failed and how, and curl's
+# own diagnostic (-S) stays on stderr. No -f: the status is read via -w instead.
 if [ -z "$version" ]; then
 	rel_desc="the latest release"
 else
 	rel_desc="v${version}"
 fi
+# fetch WHAT URL OUT   (WHAT is "binary" or "checksum")
 fetch() {
-	if ! curl -fsSL "$1" -o "$2"; then
-		echo "tailport: no tailport build for ${goos}/${goarch} in ${rel_desc} (could not download $1)" >&2
+	f_what="$1"
+	f_rc=0
+	f_code="$(curl -sSL -o "$3" -w '%{http_code}' "$2")" || f_rc=$?
+	if [ "$f_rc" -ne 0 ]; then
+		echo "tailport: ${f_what} download for ${goos}/${goarch} (${rel_desc}) failed (curl exit ${f_rc}): $2" >&2
 		exit 1
 	fi
+	case "$f_code" in
+	2?? | 000) return 0 ;; # 000: non-HTTP scheme (the file:// test seam)
+	404)
+		if [ "$f_what" = "binary" ]; then
+			echo "tailport: no tailport build for ${goos}/${goarch} in ${rel_desc} ($2 returned HTTP 404)" >&2
+			exit 1
+		fi
+		;;
+	esac
+	echo "tailport: ${f_what} download for ${goos}/${goarch} (${rel_desc}) failed with HTTP ${f_code}: $2" >&2
+	exit 1
 }
-fetch "$url" "$tmp_bin"
-fetch "$sha_url" "$tmp_sha"
+fetch binary "$url" "$tmp_bin"
+fetch checksum "$sha_url" "$tmp_sha"
 
 # The .sha256 file is "<hash>  <asset-name>" (sha256sum's GNU format). Read
 # just the hash rather than using `sha256sum -c`, since the recorded filename

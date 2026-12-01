@@ -482,16 +482,82 @@ check_platform Darwin x86_64 tailport-darwin-arm64 darwin-x86_64-rosetta 1
 # proc_translated must only matter on Darwin's x86_64 branch.
 check_platform Linux x86_64 tailport-linux-amd64 linux-ignores-translated 1
 
-echo "== missing asset: clear error naming the platform and release =="
-HM="$WORKDIR/home-missing"
-mkdir -p "$HM"
-capture_install sh "$GOOD" "HOME=$HM" "PATH=$STUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64"
-assert_rc_nonzero "missing asset exits nonzero"
-assert_out_contains "no tailport build for darwin/amd64 in the latest release" "missing asset names platform + latest"
-capture_install sh "$GOOD" "HOME=$HM" "PATH=$STUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64" "TAILPORT_VERSION=v0.0.1"
-assert_rc_nonzero "missing pinned asset exits nonzero"
-assert_out_contains "no tailport build for darwin/amd64 in v0.0.1" "missing asset names platform + pinned version"
-if [ ! -e "$HM/.local/bin/tailport" ]; then pass "nothing installed on missing asset"; else fail "dest created on missing asset"; fi
+echo "== download failures: 404 binary vs other failures (srwm) =="
+# A curl stub standing in for the network: real file:// fetches cannot produce
+# an HTTP status. It copies from the fixture tree on 200 and otherwise mimics
+# `curl -sSL -o OUT -w '%{http_code}' URL` without -f: the status is printed,
+# nothing is written, rc stays 0. FAKE_CURL_RC makes it fail like a transport
+# error (diagnostic on stderr, nonzero rc).
+CSTUB="$WORKDIR/curlstub"
+mkdir -p "$CSTUB"
+cp "$STUB/uname" "$STUB/sysctl" "$CSTUB/"
+cat >"$CSTUB/curl" <<'EOF'
+#!/bin/sh
+out="" url="" wfmt=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift ;;
+	-w) wfmt="$2"; shift ;;
+	-*) ;;
+	*) url="$1" ;;
+	esac
+	shift
+done
+case "$url" in
+*.sha256) code="${FAKE_SHA_CODE:-200}"; rc="${FAKE_SHA_RC:-0}" ;;
+*) code="${FAKE_BIN_CODE:-200}"; rc="${FAKE_BIN_RC:-0}" ;;
+esac
+if [ "$rc" -ne 0 ]; then
+	echo "curl: ($rc) Could not resolve host: fake" >&2
+	exit "$rc"
+fi
+if [ "$code" = 200 ]; then
+	cp "${url#file://}" "$out"
+fi
+[ -n "$wfmt" ] && printf '%s' "$code"
+exit 0
+EOF
+chmod +x "$CSTUB/curl"
+
+# A fixture that has NO darwin/amd64 asset whatever host this runs on; the 404
+# comes from the stub, which is also what GitHub returns for a missing asset.
+NOAMD="$WORKDIR/no-darwin-amd64"
+for t in linux-amd64 linux-arm64 darwin-arm64; do
+	ASSET="tailport-$t"
+	build_mock "$NOAMD" latest "" "$ASSET" 0.3.8
+done
+ASSET="$REAL_ASSET"
+
+# check_dlfail <label> <want-substring> <must-not-contain> [extra env...]
+check_dlfail() {
+	df_label="$1"
+	df_want="$2"
+	df_not="$3"
+	shift 3
+	df_home="$WORKDIR/home-dl-$df_label"
+	mkdir -p "$df_home"
+	capture_install sh "$NOAMD" "HOME=$df_home" "PATH=$CSTUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64" "$@"
+	assert_rc_nonzero "$df_label: exits nonzero"
+	assert_out_contains "$df_want" "$df_label: message"
+	case "$OUT" in
+	*"$df_not"*) fail "$df_label: message must not contain '$df_not' -- output was: $OUT" ;;
+	*) pass "$df_label: does not claim '$df_not'" ;;
+	esac
+	if [ ! -e "$df_home/.local/bin/tailport" ]; then pass "$df_label: nothing installed"; else fail "$df_label: dest created"; fi
+}
+check_dlfail 404-latest "no tailport build for darwin/amd64 in the latest release" "checksum" FAKE_BIN_CODE=404
+check_dlfail 404-pinned "no tailport build for darwin/amd64 in v0.0.1" "checksum" FAKE_BIN_CODE=404 TAILPORT_VERSION=v0.0.1
+check_dlfail bin-500 "binary download for darwin/amd64 (the latest release) failed with HTTP 500" "no tailport build" FAKE_BIN_CODE=500
+check_dlfail bin-transport "binary download for darwin/amd64 (the latest release) failed (curl exit 6)" "no tailport build" FAKE_BIN_RC=6
+assert_out_contains "Could not resolve host: fake" "bin-transport: curl's own diagnostic preserved"
+check_dlfail sha-404 "checksum download for darwin/amd64 (the latest release) failed with HTTP 404" "no tailport build" FAKE_SHA_CODE=404
+check_dlfail sha-transport "checksum download for darwin/amd64 (v0.0.1) failed (curl exit 6)" "no tailport build" FAKE_SHA_RC=6 TAILPORT_VERSION=v0.0.1
+# And the same stub with everything 200 still installs (stub fidelity check).
+HS="$WORKDIR/home-dl-ok"
+mkdir -p "$HS"
+capture_install sh "$ALLT" "HOME=$HS" "PATH=$CSTUB:$PATH" "FAKE_OS=Darwin" "FAKE_ARCH=x86_64"
+assert_rc_zero "stub curl 200 path installs"
+assert_installed "$HS/.local/bin/tailport" tailport-darwin-amd64
 
 echo
 echo "================ SUMMARY ================"
