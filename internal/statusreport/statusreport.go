@@ -101,6 +101,10 @@ type Row struct {
 	// quick tunnel hasn't been assigned its hostname yet (cloudflared reports
 	// it only after connecting); WriteTable renders a pending note for that.
 	URL string `json:"url"`
+	// NeedsDNS marks a serve row whose name URL must resolve while tailnet
+	// addressing is IP (kata 690y; serve 404s an IP Host). Display-only: it
+	// is not part of the JSON schema.
+	NeedsDNS bool `json:"-"`
 	// Auth reports whether basic auth is enforced at the Caddy edge for this
 	// row. Only ever true for a ModePublish row (auth is a publish-only
 	// concept; ModeServe/ModeFunnel/ModeTunnel rows always carry false).
@@ -227,6 +231,7 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 	host, _ := os.Hostname()
 	tn, _ := src.tailnet()
 	fqdn := tn.FQDN
+	addr := TailnetAddr{Addressing: cfg.TailnetAddressing().Resolve(tn.MagicDNS, tn.MagicDNSKnown), SelfIPv4: tn.SelfIPv4}
 	tunnels := src.discoverTunnels(cfg)
 	published := gatherPublished(cfg, tn)
 	active, funnel, err := src.tailscaleStatus()
@@ -234,7 +239,7 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 		// Tailscale state is unavailable, but the tunnels (and any published
 		// rows the edge still knows about) are real exposures right now.
 		// Report those rows and surface the tailscale failure alongside them.
-		return Build(portscan.ResolveTailnetRows(ports, nil, false), nil, nil, published, tunnels, host, fqdn), fmt.Errorf("reading tailscale serve status: %w", err)
+		return BuildAddressed(portscan.ResolveTailnetRows(ports, nil, false), nil, nil, published, tunnels, host, fqdn, addr), fmt.Errorf("reading tailscale serve status: %w", err)
 	}
 	served := make(map[int]bool, len(active))
 	for _, p := range active {
@@ -261,7 +266,7 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 		}
 	}
 	ports = portscan.ResolveTailnetRows(ports, tsOwned, true)
-	return Build(ports, active, funnel, published, tunnels, host, fqdn), nil
+	return BuildAddressed(ports, active, funnel, published, tunnels, host, fqdn, addr), nil
 }
 
 // PublicPorts returns the local ports that carry a Caddy-edge publish or a
@@ -453,6 +458,24 @@ func shortLabel(fqdn string) string {
 // ranked above anything else; multiple public rows for one port are the
 // expected, legitimate shape.
 func Build(ports []portscan.Port, active []int, funnel map[int]int, published map[int]Published, tunnels []Tunnel, host, fqdn string) []Row {
+	return BuildAddressed(ports, active, funnel, published, tunnels, host, fqdn, TailnetAddr{})
+}
+
+// TailnetAddr is how the tailnet URLs in a report are addressed (kata 690y):
+// the EFFECTIVE addressing (zero value = names) and this node's tailnet IPv4
+// ("" if unknown). The host of each tailnet URL comes from
+// config.Addressing.TailnetURLHost, the same call the TUI makes.
+type TailnetAddr struct {
+	Addressing config.Addressing
+	SelfIPv4   string
+}
+
+// BuildAddressed is Build with an explicit tailnet addressing. Under IP
+// addressing a ModeTailnet row (reachable directly on the tailnet IP) shows
+// http://<tailnet IPv4>:<port>; a ModeServe row keeps its name URL (serve
+// 404s an IP Host) and is flagged NeedsDNS. With a zero TailnetAddr it is
+// exactly Build.
+func BuildAddressed(ports []portscan.Port, active []int, funnel map[int]int, published map[int]Published, tunnels []Tunnel, host, fqdn string, addr TailnetAddr) []Row {
 	processByPort := make(map[int]string, len(ports))
 	boundByPort := make(map[int]bool, len(ports))
 	for _, p := range ports {
@@ -514,10 +537,12 @@ func Build(ports []portscan.Port, active []int, funnel map[int]int, published ma
 		}
 		if !isFunnel && !isPublished && len(portTunnels) == 0 {
 			if !activeSet[n] && boundByPort[n] {
-				rows = append(rows, Row{Port: n, Process: process, Mode: ModeTailnet, URL: fmt.Sprintf("http://%s:%d", host, n)})
+				h, _ := addr.Addressing.TailnetURLHost(false, addr.SelfIPv4, host)
+				rows = append(rows, Row{Port: n, Process: process, Mode: ModeTailnet, URL: fmt.Sprintf("http://%s:%d", h, n)})
 				continue
 			}
-			rows = append(rows, Row{Port: n, Process: process, Mode: ModeServe, URL: fmt.Sprintf("http://%s:%d", host, n)})
+			h, needsDNS := addr.Addressing.TailnetURLHost(true, addr.SelfIPv4, host)
+			rows = append(rows, Row{Port: n, Process: process, Mode: ModeServe, URL: fmt.Sprintf("http://%s:%d", h, n), NeedsDNS: needsDNS})
 		}
 	}
 	return rows
@@ -580,6 +605,10 @@ const (
 	modeTailnetText = "tailnet (app bound)"
 )
 
+// NeedsDNSNote is the line WriteTable appends when a serve row's name URL must
+// resolve while tailnet addressing is IP (kata 690y).
+const NeedsDNSNote = "note: serve rows keep the machine name (tailscale serve rejects an IP); the name needs DNS (MagicDNS or a hosts-file entry)."
+
 // pendingHostnameNote is what WriteTable shows in a tunnel row's URL cell
 // while the hostname isn't known yet (a quick tunnel that hasn't connected).
 // WriteJSON keeps the URL empty in that case -- the machine-readable schema
@@ -602,6 +631,7 @@ func WriteTable(w io.Writer, rows []Row) {
 		return
 	}
 
+	needsDNS := false
 	var buf strings.Builder
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "MODE\tPORT\tPROCESS\tURL")
@@ -626,6 +656,7 @@ func WriteTable(w io.Writer, rows []Row) {
 			url = pendingHostnameNote
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", mode, r.Port, process, url)
+		needsDNS = needsDNS || r.NeedsDNS
 	}
 	tw.Flush()
 
@@ -640,4 +671,7 @@ func WriteTable(w io.Writer, rows []Row) {
 	out = strings.ReplaceAll(out, modePublishText, funnelStyle.Render(modePublishText))
 	out = strings.ReplaceAll(out, modeTunnelText, funnelStyle.Render(modeTunnelText))
 	fmt.Fprint(w, out)
+	if needsDNS {
+		fmt.Fprintln(w, NeedsDNSNote)
+	}
 }

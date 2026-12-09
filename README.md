@@ -236,7 +236,10 @@ hard-blocked from all three public paths.
 **Serve** is the default path and the reason tailport exists. Press `t` on a
 loopback-bound port and it's reachable at `http://<hostname>:<port>` across your
 tailnet. (An already-reachable port shows an info toast instead — there's
-nothing to serve.) Two deliberate constraints:
+nothing to serve.) With MagicDNS off or `tailnet.addressing: ip`, the URL
+keeps the machine name and a dim `· name needs DNS` hint is shown, because
+`tailscale serve` rejects an IP address (see
+[Tailnet addressing](#tailnet-addressing)). Two deliberate constraints:
 
 - **Plain HTTP**, never HTTPS/TLS serve mode. Tailscale's WireGuard tunnel
   already encrypts traffic between tailnet peers, so app-layer TLS would just
@@ -402,7 +405,8 @@ A `tailnet:` block holds one setting, `addressing` (default `auto`): how
 tailport reaches other machines on your tailnet. Today it governs the
 [Caddy edge publish path](#publishing-to-the-public-internet-caddy-edge) (`d`):
 how tailport reaches the edge's admin API, and how the edge reaches this
-machine. Tailnet URLs for served ports still use the machine name.
+machine. It also picks the host in the tailnet URLs tailport shows, copies
+(`c`/`y`) and prints in `tailport status`, as below.
 
 ```yaml
 tailnet:
@@ -425,7 +429,19 @@ tailnet:
   and tailport dials the edge's tailnet IPv4, found by `caddy.hostname` in
   `tailscale status`.
 
-Only the address that gets dialed changes. Both requests still carry the
+**Tailnet URLs in IP mode** (`ip`, or `auto` with MagicDNS off). A row an app
+serves straight on the node's tailnet IP (the `◑ tailnet` rows, and `tailnet
+(app bound)` in `tailport status`) shows `http://<tailnet IPv4>:<port>`, which
+works without any DNS. A **served** row (`tailscale serve`, `◉ tailnet`)
+keeps `http://<machine name>:<port>` and shows a dim hint that the name needs
+DNS (MagicDNS or a hosts-file entry); `c`/`y` copies that same name URL. It
+never shows an IP for a served row, because Tailscale Serve routes on the
+`Host` header and answers 404 to an IP. Localhost rows and the public
+(funnel, publish, tunnel) rows are unchanged, and if tailscale can't report
+this node's IPv4 the name URL is kept. With MagicDNS on (or `magicdns`) the
+URLs are the machine name, exactly as before.
+
+Only the address that gets dialed changes for publishing. Both requests still carry the
 machine name in their `Host` header, because Tailscale Serve answers 404 to
 an IP there and the edge's admin API admits only its own name. Routes are
 still tracked by machine name, so routes published in either mode, from any

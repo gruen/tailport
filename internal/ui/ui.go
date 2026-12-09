@@ -387,6 +387,11 @@ type portItem struct {
 	listening bool
 	host      string
 	fqdn      string
+	// addressing and selfIPv4 (kata 690y) are the session's effective tailnet
+	// addressing and this node's tailnet IPv4, threaded to routesFor so the
+	// tailnet URL's host comes from config.Addressing.TailnetURLHost.
+	addressing config.Addressing
+	selfIPv4   string
 	// funnelPublic is the public ingress port (443/8443/10000) this port is
 	// funnelled on, or 0 if it isn't funnelled. A funnelled port is exposed to
 	// the public internet, which outranks its tailnet-serve state in the UI.
@@ -3910,6 +3915,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.addressing == "" {
 				m.tailnet = msg.tailnet
 				m.addressing = m.cfg.TailnetAddressing().Resolve(msg.tailnet.MagicDNS, msg.tailnet.MagicDNSKnown)
+				// Rows built before this landed used names; rebuild so tailnet
+				// URLs reflect the resolved addressing (kata 690y).
+				rebuild := m.rebuildItems()
+				if !hadFQDN {
+					return m, tea.Batch(rebuild, m.pollPublishedCmd())
+				}
+				return m, rebuild
 			}
 			// The Init poll fired before fqdn resolved, so it couldn't know our
 			// short label. Now that we do, re-poll once so published markers
@@ -5766,7 +5778,7 @@ func (m *model) rebuildItems() tea.Cmd {
 			meta := m.cfg.Ports[n]
 			pub := m.published[n]
 			tun := m.tunnels[n]
-			items = append(items, portItem{port: p, active: m.active[n], listening: ok, host: routeHost, fqdn: m.fqdn, funnelPublic: m.funnel[n], publishHostname: pub.hostname, publishAuth: pub.auth, tunnelActive: tun.pid != 0, tunnelHostname: tun.hostname, tunnelMode: tun.mode, tunnelReady: tun.ready, tunnelForeign: m.tunnelForeign[n], dimmed: dimNonFav && !meta.Favorite, meta: meta, emoji: m.markerEmoji})
+			items = append(items, portItem{port: p, active: m.active[n], listening: ok, host: routeHost, fqdn: m.fqdn, addressing: m.addressing, selfIPv4: m.tailnet.SelfIPv4, funnelPublic: m.funnel[n], publishHostname: pub.hostname, publishAuth: pub.auth, tunnelActive: tun.pid != 0, tunnelHostname: tun.hostname, tunnelMode: tun.mode, tunnelReady: tun.ready, tunnelForeign: m.tunnelForeign[n], dimmed: dimNonFav && !meta.Favorite, meta: meta, emoji: m.markerEmoji})
 		}
 		m.decorateItems(items)
 		sortItems(items, m.sortMode)
@@ -5799,7 +5811,7 @@ func (m *model) rebuildItems() tea.Cmd {
 		// portsByNumber iff a local process is bound to it.
 		pub := m.published[n]
 		tun := m.tunnels[n]
-		items = append(items, portItem{port: p, active: m.active[n], listening: ok, host: routeHost, fqdn: m.fqdn, funnelPublic: m.funnel[n], publishHostname: pub.hostname, publishAuth: pub.auth, tunnelActive: tun.pid != 0, tunnelHostname: tun.hostname, tunnelMode: tun.mode, tunnelReady: tun.ready, tunnelForeign: m.tunnelForeign[n], meta: m.cfg.Ports[n], emoji: m.markerEmoji})
+		items = append(items, portItem{port: p, active: m.active[n], listening: ok, host: routeHost, fqdn: m.fqdn, addressing: m.addressing, selfIPv4: m.tailnet.SelfIPv4, funnelPublic: m.funnel[n], publishHostname: pub.hostname, publishAuth: pub.auth, tunnelActive: tun.pid != 0, tunnelHostname: tun.hostname, tunnelMode: tun.mode, tunnelReady: tun.ready, tunnelForeign: m.tunnelForeign[n], meta: m.cfg.Ports[n], emoji: m.markerEmoji})
 	}
 	m.decorateItems(items)
 	sortItems(items, m.sortMode)
@@ -7575,7 +7587,7 @@ func keyLegendDescs(emoji bool) map[string]string {
 		"o":      "Tunnel the selected port to the PUBLIC INTERNET via a Cloudflare\nQUICK Tunnel (" + tunnelled + "), run by the cloudflared binary (kata nc1j; split\nfrom the named tunnel under kata p7c5). Only offered when cloudflared\nis installed. No Cloudflare account needed: gets a random\nhttps://<name>.trycloudflare.com URL, unauthenticated, that appears\nonce it starts. o is a TOGGLE: on a quick-tunnelled port it tears the\ntunnel down immediately, no confirm; otherwise it confirms first (:22\nrefused) -- no mode prompt any more, o ALWAYS runs quick. The tunnel\nsurvives tailport exiting. Press O to run this port's NAMED tunnel\ninstead (config.yaml-bound, its own key, shown only here and in\n`tailport quickstart` -- not the bottom bar); o never touches a named\ntunnel already running on this port, and O never touches a quick one.\nA THIRD public path, independent of funnel and publish — since kata\nth05 a port may carry all three at once (each is its own route\nsub-row and confirms separately). While a tunnel runs, its cloudflared\nmetrics port is labelled in the list (cloudflared metrics for :<port>)\nand can't be exposed by t/p/d/e/o/O.",
 		"O":      "Run the NAMED Cloudflare Tunnel bound to the selected port in\nconfig.yaml (" + tunnelled + ", kata p7c5): ports.<port>.cloudflare {tunnel,\nhostname}. No prompts -- an unbound port, a missing\n`cloudflared tunnel login`, or an invalid tunnel/hostname all refuse\nwith a toast naming the fix, rather than asking for one interactively.\nNeeds a tunnel you already created (`cloudflared tunnel create`) and\nrouted a hostname to (`cloudflared tunnel route dns`) -- tailport\nnever provisions either. O is a TOGGLE: on this port's named tunnel\nit tears it down immediately, no confirm; otherwise it confirms\nfirst, naming the exact https://<hostname> and the tunnel it will\nrun (:22 refused), and pins that tunnel's ingress to exactly this\nhostname. A named tunnel serves only ONE port at a time -- a second\nport bound to the same name is refused while the first is running.\nO never touches a QUICK tunnel already running on this port; press o\nto stop that one instead. Help-only: NOT shown in the bottom bar\n(like Redo) -- only here and in `tailport quickstart`.",
 		"e":      "Edit the selected port's publish config through the Caddy edge\n(kata prp1): runs the full setup flow (prefilled with its\ncurrent/remembered hostname when known) ending in the same y/n\nconfirm d uses. On a port that's already published it changes the\nAUTH in place; changing it to a NEW hostname while still published is\nrefused (unpublish first with d, then publish at the new name) so the\nold public route is never left dangling. Same refuse-guards as d\n(busy, :22, locked); e never de-escalates.",
-		"c":      "Copy the selected port's URL to the clipboard, via OSC 52 so it\nworks even over SSH (needs a terminal that supports it; tmux: set -g\nset-clipboard on). It copies the URL for the port's current exposure: a\nPUBLISHED port's public https://<hostname>, a LAN bind's\nhttp://<lan-ip>:<port>, a localhost-only or offline port's\nhttp://localhost:<port>, otherwise the tailnet http://<host>:<port>\n(served, tailnet, funnel). The copy is confirmed inline with a ✓, or by\na toast that names the exact URL copied. Turning an exposure on (t, p,\nd, o or O) lands the cursor on the route it just created, so c (or its\nalias y) copies that new URL right away.",
+		"c":      "Copy the selected port's URL to the clipboard, via OSC 52 so it\nworks even over SSH (needs a terminal that supports it; tmux: set -g\nset-clipboard on). It copies the URL for the port's current exposure: a\nPUBLISHED port's public https://<hostname>, a LAN bind's\nhttp://<lan-ip>:<port>, a localhost-only or offline port's\nhttp://localhost:<port>, otherwise the tailnet http://<host>:<port>\n(served, tailnet, funnel). With tailnet.addressing ip (or MagicDNS off) an\napp bound straight to the tailnet IP shows and copies http://<tailnet-ip>:<port>;\na served row keeps the name (serve rejects an IP) and shows a \"needs DNS\" hint. The copy is confirmed inline with a ✓, or by\na toast that names the exact URL copied. Turning an exposure on (t, p,\nd, o or O) lands the cursor on the route it just created, so c (or its\nalias y) copies that new URL right away.",
 		"i":      "Copy the selected port's bare PID (e.g. 12345) to the clipboard,\nvia the same OSC 52 path as c. PID is a property of the PORT, not the\nroute you're navigated to, so this always resolves to the port even\nwhen a route sub-row is selected. Refuses with a toast and copies\nnothing when the PID can't be resolved (0) -- a foreign-owned port, or\na favorite that's currently down.",
 		"I":      "Copy a ready-to-run kill command for the selected port's PID\n(e.g. \"kill 12345\", SIGTERM -- no signal flag), via the same path as\ni. A safe manual stand-in until an in-app kill exists. Refuses on a\nlocked port (press x to unlock first); that lock check runs before\nthe Pid==0 refusal below. Same Pid==0 refusal as i: no command is\ncopied for an unresolved PID.",
 		"f":      "Favorite the selected port (marks it ★). Favorites are a durable\nshortlist — one of the two `a` views — that survives restarts and\nstays visible even when the process isn't running.",
@@ -7756,6 +7768,9 @@ func (m model) helpContent() string {
 			"and out). `tailscale serve` only matters for a LOOPBACK-bound app: a\n" +
 			"wildcard-bound port (0.0.0.0) is already reachable on the tailnet\n" +
 			"without serving — see the marker legend and each row's description.\n" +
+			"With MagicDNS off (or tailnet.addressing: ip) a wildcard/tailnet-bound\n" +
+			"port shows the tailnet IP; a served port keeps the name, which then\n" +
+			"needs DNS (MagicDNS or a hosts entry) since serve rejects an IP.\n" +
 			"A port can also be exposed to the PUBLIC internet, through THREE\n" +
 			"independent paths. Each is its own opt-in with its own y/n confirm,\n" +
 			"and they can run side by side on one port:\n" +

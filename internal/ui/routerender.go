@@ -258,6 +258,24 @@ func renderRouteLine(b blockInput, r route, i int) string {
 		urlText = truncateCells(urlText, avail)
 	}
 
+	// The DNS hint (kata 690y) is lowest priority: it appears only when the
+	// whole URL and the other adornments already fit, in the longest form that
+	// fits, and is dropped otherwise -- it never truncates the URL or wraps.
+	hint := ""
+	if r.needsDNS {
+		room, bounded := 0, false // unbounded when the width is unknown
+		if b.width > 0 {
+			bounded = true
+			room = b.width - lipgloss.Width(prefix) - lipgloss.Width(urlText) - lipgloss.Width(adorn) - 2
+		}
+		for _, h := range []string{needsDNSHint, needsDNSHintShort} {
+			if !bounded || lipgloss.Width(h) <= room {
+				hint = "  " + routeMutedStyle.Render(h)
+				break
+			}
+		}
+	}
+
 	var styledURL string
 	switch {
 	case selected:
@@ -270,8 +288,17 @@ func renderRouteLine(b blockInput, r route, i int) string {
 		styledURL = urlText
 	}
 
-	return prefix + styledURL + adorn
+	return prefix + styledURL + hint + adorn
 }
+
+// needsDNSHint is the dim note on a tailnet SERVE route whose URL stays a
+// machine name while tailnet.addressing is IP (kata 690y): `tailscale serve`
+// routes on Host and 404s an IP, so the name must resolve. Short form for
+// narrow terminals.
+const (
+	needsDNSHint      = "· name needs DNS (MagicDNS or hosts entry)"
+	needsDNSHintShort = "· needs DNS"
+)
 
 // routeAdornments builds the trailing, 2-space-separated adornment sequence
 // for routes[i]: auth glyph, then "· stale", then the copied confirmation --

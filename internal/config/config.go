@@ -290,6 +290,34 @@ func (a Addressing) Resolve(magicDNS, known bool) Addressing {
 	}
 }
 
+// TailnetURLHost is the ONE decision of which host a tailport-built tailnet
+// URL uses (kata 690y); the TUI and `tailport status` both call it, so what
+// is displayed, copied and reported cannot drift. a is the EFFECTIVE
+// addressing (already resolved), served says the row is a `tailscale serve`
+// forward, selfIPv4 is this node's tailnet IPv4 ("" if unknown) and name is
+// the short machine name.
+//
+//   - Name mode (anything but AddressingIP): name, byte for byte as before.
+//   - IP mode, row reachable directly on the tailnet IP (an app bound to it or
+//     to a wildcard): selfIPv4, or name when the IPv4 is unknown (never an
+//     invented URL).
+//   - IP mode, serve row: ALWAYS name, with needsDNS=true. `tailscale serve`
+//     routes on the Host header and 404s an IP Host (verified live), so an IP
+//     URL for a serve row would be dead; the name works once something
+//     resolves it (MagicDNS or a hosts-file entry).
+func (a Addressing) TailnetURLHost(served bool, selfIPv4, name string) (host string, needsDNS bool) {
+	if a != AddressingIP {
+		return name, false
+	}
+	if served {
+		return name, true
+	}
+	if selfIPv4 == "" {
+		return name, false
+	}
+	return selfIPv4, false
+}
+
 // TailnetConfig holds tailport-wide tailnet settings (kata e055). It is
 // top-level rather than under caddy: because more than the Caddy edge reads
 // it (the tailnet-URL sibling, kata 690y). Like the other blocks it is ALWAYS

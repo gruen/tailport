@@ -63,6 +63,8 @@ func (i portItem) serviceState() serviceState {
 		pausedOther:   i.pausedOther,
 		host:          i.host,
 		fqdn:          i.fqdn,
+		addressing:    i.addressing,
+		selfIPv4:      i.selfIPv4,
 	}
 }
 

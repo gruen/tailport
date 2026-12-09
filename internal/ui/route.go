@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gruen/tailport/internal/config"
 	"github.com/gruen/tailport/internal/portscan"
 	"github.com/gruen/tailport/internal/tsserve"
 )
@@ -39,12 +40,13 @@ const (
 
 // route is one reachable (or degraded) path to a service.
 type route struct {
-	kind    routeKind
-	url     string // copyable address; "" for offline, a still-starting tunnel, or a foreign one
-	auth    bool   // publish (caddy) route behind shared basic-auth
-	served  bool   // tailnet route provenance: true = via `tailscale serve`, false = via a wide/tailnet-IP bind
-	stale   bool   // administratively present but not functionally live: tailnet served-but-nothing-listening (a dangling forward), OR a tunnel with zero ready edge connections (kata aprt)
-	foreign bool   // tunnel only (kata aprt): a cloudflared tailport does NOT own covers this port -- surfaced as drift, never signalled or touched
+	kind     routeKind
+	url      string // copyable address; "" for offline, a still-starting tunnel, or a foreign one
+	auth     bool   // publish (caddy) route behind shared basic-auth
+	needsDNS bool   // tailnet serve route shown by NAME while addressing is IP (kata 690y): the name must resolve (MagicDNS or a hosts entry)
+	served   bool   // tailnet route provenance: true = via `tailscale serve`, false = via a wide/tailnet-IP bind
+	stale    bool   // administratively present but not functionally live: tailnet served-but-nothing-listening (a dangling forward), OR a tunnel with zero ready edge connections (kata aprt)
+	foreign  bool   // tunnel only (kata aprt): a cloudflared tailport does NOT own covers this port -- surfaced as drift, never signalled or touched
 	// routePaused only (kata p2r5): the remembered program behind the paused
 	// serve, and whether a DIFFERENT program is listening on the port now.
 	pausedExe, pausedCwd string
@@ -86,6 +88,11 @@ type serviceState struct {
 	pausedOther   bool
 	host          string // this node's tailnet short host (m.host) for tailnet URLs; "" if tailscale down
 	fqdn          string // this node's FQDN (m.fqdn) for the funnel PublicURL
+	// addressing / selfIPv4 (kata 690y) pick the host of the tailnet URL via
+	// config.Addressing.TailnetURLHost: addressing is the session's effective
+	// value ("" reads as names), selfIPv4 this node's tailnet IPv4 ("" unknown).
+	addressing config.Addressing
+	selfIPv4   string
 }
 
 // routesFor derives the ordered route list for one service from its live
@@ -136,9 +143,10 @@ func routesFor(s serviceState) []route {
 	// that distinction across from the scanner, so the served route goes stale
 	// whenever loopbackUp is false OR no127 is true.
 	if s.host != "" {
-		tailnetURL := addressFor(s.host, s.port)
+		urlHost, needsDNS := s.addressing.TailnetURLHost(s.served, s.selfIPv4, s.host)
+		tailnetURL := addressFor(urlHost, s.port)
 		if s.served {
-			routes = append(routes, route{kind: routeTailnet, served: true, stale: !(loopbackUp && !s.no127), url: tailnetURL})
+			routes = append(routes, route{kind: routeTailnet, served: true, stale: !(loopbackUp && !s.no127), url: tailnetURL, needsDNS: needsDNS})
 		} else if (s.bindScope == portscan.ScopeWildcard || s.bindScope == portscan.ScopeTailnet) && s.listening {
 			routes = append(routes, route{kind: routeTailnet, served: false, stale: false, url: tailnetURL})
 		}
