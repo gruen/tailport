@@ -574,7 +574,13 @@ type refreshMsg struct {
 
 // fqdnMsg carries the node's MagicDNS name, fetched once at startup and cached
 // (it's static for the session), keeping the heaviest call out of the poll.
-type fqdnMsg struct{ fqdn string }
+// tailnet is the rest of that same status read (kata e055): the MagicDNS flag,
+// this node's tailnet IPv4 and the peers, from which the session's effective
+// tailnet addressing is resolved once.
+type fqdnMsg struct {
+	fqdn    string
+	tailnet tsserve.Tailnet
+}
 
 // detectOperatorMsg carries the result of tsserve.DetectOperatorNotSet's
 // best-effort, read-only proactive check (kata tapv). ok is false when the
@@ -776,9 +782,17 @@ type lastPurgeExpireMsg struct{ gen int }
 type pendingPublish struct {
 	hostname string
 	label    string
+	dial     string // the backend dial target ("" = label; a tailnet IP under IP addressing, kata e055)
 	port     int
 	withAuth bool // auth was requested; rebuild from cfg.Caddy.AuthUser/AuthHash
 	retried  bool // a Kind==None retry has already fired (bounds it to once)
+}
+
+// backendFor re-assembles the carried backend for a re-issued publish on port
+// (the conflict retry and the take-over resume), dialing exactly what the
+// original attempt dialed.
+func (p pendingPublish) backendFor(port int) caddyedge.Backend {
+	return caddyedge.Backend{Label: p.label, Dial: p.dial, Port: port}
 }
 
 // publishPollMsg carries one edge-poll result (kata v1z5 step 5). On err the
@@ -929,6 +943,16 @@ type model struct {
 	// fqdn is this node's MagicDNS name (host.tailnet.ts.net), refreshed
 	// alongside serve/funnel status and used to build public funnel URLs.
 	fqdn string
+	// tailnet is the session's `tailscale status` snapshot (kata e055), read
+	// once alongside fqdn: MagicDNS on/off, this node's tailnet IPv4, and the
+	// peers the Caddy edge is looked up among under IP addressing.
+	tailnet tsserve.Tailnet
+	// addressing is the session's EFFECTIVE tailnet addressing (kata e055):
+	// config.AddressingMagicDNS or config.AddressingIP, resolved ONCE from
+	// tailnet.addressing plus the MagicDNS flag (config.Addressing.Resolve)
+	// when fqdnMsg lands. Empty until then, which reads as MagicDNS names.
+	// Everything that picks names vs IPs reads this one value via useIPs.
+	addressing config.Addressing
 	// showAllPorts selects the list view: false = Favorites (only ports
 	// marked meta.Favorite), true = All ports (every currently-listening
 	// port). Toggled by "a".
@@ -1899,8 +1923,8 @@ func autoRefresh() tea.Msg {
 // so it's kept out of the periodic poll (the heaviest call -- it walks the
 // netmap). Best-effort: an empty result just degrades public URLs to hostless.
 func fetchFQDN() tea.Msg {
-	fqdn, _ := tsserve.FQDN()
-	return fqdnMsg{fqdn: fqdn}
+	t, _ := tsserve.ReadTailnet()
+	return fqdnMsg{fqdn: t.FQDN, tailnet: t}
 }
 
 // detectOperator runs the proactive, read-only operator check (kata tapv):
@@ -1956,26 +1980,78 @@ func publishTick() tea.Cmd {
 }
 
 // shortLabel derives this machine's short MagicDNS label -- the first
-// `.`-component of its FQDN (from Self.DNSName). This is the backend label the
-// Caddy edge dials (`<label>:<port>`), and the key the poll filters live routes
-// by. Returns "" for an empty fqdn (tailscale down / not yet resolved), which
-// the callers guard against.
+// `.`-component of its FQDN (from Self.DNSName). This is the backend label a
+// published route names in its upstream Host (`<label>:<port>`) and, under
+// MagicDNS addressing, also dials; it is the key the poll filters live routes
+// by in either addressing mode (kata e055). Returns "" for an empty fqdn
+// (tailscale down / not yet resolved), which the callers guard against.
 func shortLabel(fqdn string) string {
 	return strings.SplitN(fqdn, ".", 2)[0]
 }
 
-// caddyClient builds the edge client from cfg.Caddy (AdminURL from
-// hostname:admin_port, ServerName from server_name), or returns the test
-// override when one is injected. The nil HTTPClient means caddyedge's own 5s
-// default timeout bounds each call.
+// caddyClient builds the edge client from cfg.Caddy (hostname, admin_port,
+// server_name) under the session's addressing, or returns the test override
+// when one is injected. The nil HTTPClient means caddyedge's own 5s default
+// timeout bounds each call. With MagicDNS names this is the pre-e055 client
+// (http://<hostname>:<admin_port>); with tailnet IPs it dials the edge's IP
+// from the status snapshot and keeps Host: <hostname>:<admin_port>, and an
+// edge missing from the snapshot yields a client that fails every call with
+// caddyedge.ErrEdgeNotOnTailnet (the publish paths refuse up front with that
+// same message; see addressingRefusal).
 func (m model) caddyClient() *caddyedge.Client {
 	if m.caddyClientOverride != nil {
 		return m.caddyClientOverride
 	}
-	return &caddyedge.Client{
-		AdminURL:   "http://" + m.cfg.Caddy.Hostname + ":" + strconv.Itoa(m.cfg.Caddy.AdminPort),
-		ServerName: m.cfg.Caddy.ServerName,
+	c, _ := m.edgeClient()
+	return c
+}
+
+// edgeClient is caddyClient without the test override, returning the
+// lookup error too (kata e055).
+func (m model) edgeClient() (*caddyedge.Client, error) {
+	return caddyedge.EdgeClient(m.cfg.Caddy.Hostname, m.cfg.Caddy.AdminPort, m.cfg.Caddy.ServerName, m.useIPs(), m.tailnet.PeerIPv4)
+}
+
+// useIPs reports whether this session addresses tailnet machines by tailnet IP
+// rather than MagicDNS name (kata e055): the effective addressing resolved
+// once when fqdnMsg landed. Unresolved (still "") means names, the pre-e055
+// behavior.
+func (m model) useIPs() bool { return m.addressing == config.AddressingIP }
+
+// publishBackend is the backend a publish from THIS machine's port targets
+// (kata e055): always labelled by this machine's short name (the upstream Host
+// and the ownership key), dialed by that name under MagicDNS addressing (Dial
+// empty: the pre-e055 route, byte for byte) or by this machine's tailnet IPv4
+// under IP addressing.
+func (m model) publishBackend(port int) caddyedge.Backend {
+	b := caddyedge.Backend{Label: shortLabel(m.fqdn), Port: port}
+	if m.useIPs() {
+		b.Dial = m.tailnet.SelfIPv4
 	}
+	return b
+}
+
+// addressingRefusal is the publish path's pre-flight for tailnet IP addressing
+// (kata e055), "" when there is nothing to refuse (always, under MagicDNS
+// names). Under IP addressing it refuses when this machine has no tailnet IPv4
+// for the edge to dial back to, and -- when checkEdge -- when caddy.hostname
+// names no machine in the status snapshot, so there is no IP to reach the
+// edge's admin API at. checkEdge is false only where caddy.hostname may still
+// be about to change (the fresh-setup prompt hasn't run yet). An injected
+// test client skips the edge lookup, as caddyClient does.
+func (m model) addressingRefusal(checkEdge bool) string {
+	if !m.useIPs() {
+		return ""
+	}
+	if m.tailnet.SelfIPv4 == "" {
+		return "this machine has no tailnet IPv4 address, so the Caddy edge has nothing to dial (tailnet.addressing uses tailnet IPs here)"
+	}
+	if checkEdge && m.caddyClientOverride == nil {
+		if _, err := m.edgeClient(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 // pollPublishedCmd is the published-state poll (kata v1z5 step 5): a remote
@@ -2047,14 +2123,17 @@ func (m *model) pollPublishedCmd() tea.Cmd {
 // be on before the public route is created, so a serve-enable failure
 // short-circuits and NO public route is ever created for a backend that isn't
 // actually serving. This is deliberately not two concurrently-batched cmds.
-func publishCmd(client *caddyedge.Client, hostname, label string, port int, auth *caddyedge.BasicAuth, enableServe bool) tea.Cmd {
+// b is the backend (label, port, and the dial target under the session's
+// addressing; see publishBackend).
+func publishCmd(client *caddyedge.Client, hostname string, b caddyedge.Backend, auth *caddyedge.BasicAuth, enableServe bool) tea.Cmd {
+	port := b.Port
 	return func() tea.Msg {
 		if enableServe {
 			if err := tsserve.On(port); err != nil {
 				return publishDoneMsg{port: port, err: err}
 			}
 		}
-		return publishDoneMsg{port: port, err: client.Publish(context.Background(), hostname, label, port, auth)}
+		return publishDoneMsg{port: port, err: client.PublishBackend(context.Background(), hostname, b, auth)}
 	}
 }
 
@@ -2897,6 +2976,14 @@ func (m *model) requestPublish(port int) tea.Cmd {
 	if m.cfg.Ports[port].Locked {
 		return m.setErr(fmt.Sprintf("port :%d is locked — press x to unlock", port))
 	}
+	// 6c. tailnet IP addressing pre-flight (kata e055). The edge lookup only
+	// runs once caddy.domain is set: before that, the fresh-setup flow below is
+	// about to prompt for caddy.hostname, and refusing on the OLD value would
+	// shadow the very prompt that fixes it (enterPublishHostDialog checks it
+	// after the prompt instead).
+	if msg := m.addressingRefusal(m.cfg.Caddy.Domain != ""); msg != "" {
+		return m.setErr(msg)
+	}
 	// All refuse-guards passed. Record the port ONCE, up front, so both the
 	// hostname/domain-capture steps and the shared host-dialog continuation can
 	// read it.
@@ -2959,8 +3046,10 @@ func (m *model) publishSetupOrHostDialog() tea.Cmd {
 
 	// 8. CONFIGURED (caddy.domain set): open the host dialog directly, with NO
 	// hostname prompt -- so an invalid stored hostname can't be corrected inline
-	// here and must be REFUSED. We dial the edge admin API by caddy.hostname, and
-	// the edge derives its admin origin from the SHORT MagicDNS label only (ycv1
+	// here and must be REFUSED. We reach the edge admin API by caddy.hostname
+	// (its name, or the IP that name maps to under IP addressing, kata e055,
+	// with the name still sent as Host), and the edge derives its admin origin
+	// from its SHORT machine name only (ycv1
 	// §4d): a blank hostname (it defaults to "caddy" at config load, so this is
 	// unusual) leaves nothing to dial; an FQDN-shaped one (contains a dot) would
 	// silently 403 at the edge. A configured user who hand-broke caddy.hostname
@@ -2973,7 +3062,7 @@ func (m *model) publishSetupOrHostDialog() tea.Cmd {
 		return m.setErr(fmt.Sprintf("publish is unconfigured: set caddy.hostname in %s (see docs/caddy-edge.md)", where))
 	}
 	if strings.Contains(m.cfg.Caddy.Hostname, ".") {
-		return m.setErr(fmt.Sprintf("caddy.hostname %q looks like an FQDN — use the short MagicDNS label (the edge admits only its short name; an FQDN silently 403s). See docs/caddy-edge.md", m.cfg.Caddy.Hostname))
+		return m.setErr(fmt.Sprintf("caddy.hostname %q looks like an FQDN — use the edge's short tailnet machine name (the edge admits only its short name; an FQDN silently 403s). See docs/caddy-edge.md", m.cfg.Caddy.Hostname))
 	}
 	return m.enterPublishHostDialog()
 }
@@ -3063,6 +3152,14 @@ func (m *model) requestEditPublish(port int) tea.Cmd {
 // just saved) -- all three set m.publishPort first, which this reads.
 func (m *model) enterPublishHostDialog() tea.Cmd {
 	port := m.publishPort
+	// Tailnet IP addressing pre-flight (kata e055), now that caddy.hostname is
+	// final on every path in here (including just after the fresh-setup
+	// hostname prompt): refuse before asking for a hostname to publish at if
+	// the edge or this machine has no tailnet IP to use.
+	if msg := m.addressingRefusal(true); msg != "" {
+		m.clearPublishFlow()
+		return m.setErr(msg)
+	}
 	// kata prp1: prefer the label from this port's remembered/current
 	// published hostname (m.lastPublish -- populated from a successful
 	// publish AND the live edge poll, so "remembered" and "currently live"
@@ -3148,7 +3245,7 @@ func (m *model) updatePublishEntry(msg tea.KeyMsg) tea.Cmd {
 		// below -- hostname runs FIRST because it's needed to reach the edge's
 		// admin API at all. The input is prefilled with the CURRENT
 		// caddy.hostname (default "caddy"), so hitting enter unedited is a
-		// same-value no-op. esc aborts; enter validates a single MagicDNS label
+		// same-value no-op. esc aborts; enter validates a single machine-name label
 		// (caddyedge.ValidLabel -- blank or dotted/FQDN-shaped both fail, which
 		// is exactly the silent-403 bug class this prompt exists to prevent),
 		// persists caddy.hostname ONLY when the value actually CHANGED (skipping
@@ -3161,7 +3258,7 @@ func (m *model) updatePublishEntry(msg tea.KeyMsg) tea.Cmd {
 		case "enter":
 			hostname := strings.TrimSpace(m.publishInput.Value())
 			if !caddyedge.ValidLabel(hostname) {
-				return m.setErr(fmt.Sprintf("invalid tailnet hostname %q — enter the edge's short MagicDNS label (letters, digits, hyphens; no dots)", hostname))
+				return m.setErr(fmt.Sprintf("invalid tailnet hostname %q — enter the edge's short tailnet machine name (letters, digits, hyphens; no dots)", hostname))
 			}
 			if hostname != m.cfg.Caddy.Hostname {
 				if err := m.cfg.SaveCaddyHostname(hostname); err != nil {
@@ -3417,6 +3514,14 @@ func (m *model) confirmPublish() tea.Cmd {
 		m.clearPublishFlow()
 		return m.setErr("cannot determine this machine's tailnet name — is tailscale up?")
 	}
+	// Tailnet IP addressing pre-flight (kata e055), also before any credential
+	// is persisted: the backstop for every path into this confirm (the setup
+	// flow already checked it in enterPublishHostDialog, the remembered
+	// republish in requestPublish).
+	if msg := m.addressingRefusal(true); msg != "" {
+		m.clearPublishFlow()
+		return m.setErr(msg)
+	}
 
 	var auth *caddyedge.BasicAuth
 	if m.publishWithAuth {
@@ -3443,18 +3548,18 @@ func (m *model) confirmPublish() tea.Cmd {
 		auth = &caddyedge.BasicAuth{User: m.cfg.Caddy.AuthUser, Hash: m.cfg.Caddy.AuthHash}
 	}
 
-	label := shortLabel(m.fqdn)
+	backend := m.publishBackend(port)
 	client := m.caddyClient()
 
 	// Carry the (secret-free) publish parameters so the conflict path can name
 	// the attempted hostname and, on a cleared conflict (Kind==None), re-issue
 	// the publish once (kata qfbf). retried starts false: this is a fresh attempt.
-	m.pendingPublish = pendingPublish{hostname: hostname, label: label, port: port, withAuth: auth != nil}
+	m.pendingPublish = pendingPublish{hostname: hostname, label: backend.Label, dial: backend.Dial, port: port, withAuth: auth != nil}
 
 	// Drop the flow state (esp. the plaintext password) BEFORE the op runs.
 	m.clearPublishFlow()
 	m.pending = port
-	return publishCmd(client, hostname, label, port, auth, enableServe)
+	return publishCmd(client, hostname, backend, auth, enableServe)
 }
 
 // clearPurgeFlow resets the force-purge / take-over confirm state (kata 6n15) to
@@ -3767,6 +3872,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, w := range m.cfg.PauseWarnings() {
 				warns = append(warns, "config: "+w)
 			}
+			for _, w := range m.cfg.AddressingWarnings() {
+				warns = append(warns, "config: "+w)
+			}
 			if m.pausedLoadErr != nil {
 				warns = append(warns, m.pausedLoadErr.Error())
 			}
@@ -3791,6 +3899,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.fqdn != "" {
 			hadFQDN := m.fqdn != ""
 			m.fqdn = msg.fqdn
+			// Resolve the session's tailnet addressing ONCE, from the same
+			// status read (kata e055): tailnet.addressing plus whether this
+			// tailnet has MagicDNS on. Every names-vs-IPs decision reads it.
+			if m.addressing == "" {
+				m.tailnet = msg.tailnet
+				m.addressing = m.cfg.TailnetAddressing().Resolve(msg.tailnet.MagicDNS, msg.tailnet.MagicDNSKnown)
+			}
 			// The Init poll fired before fqdn resolved, so it couldn't know our
 			// short label. Now that we do, re-poll once so published markers
 			// appear promptly instead of waiting a full 15s tick.
@@ -4181,7 +4296,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.pending = msg.port
 				// Serve is already on from the first attempt (publishCmd enables it
 				// before Publish), so don't re-run it here: enableServe=false.
-				return m, publishCmd(m.caddyClient(), msg.hostname, m.pendingPublish.label, msg.port, auth, false)
+				return m, publishCmd(m.caddyClient(), msg.hostname, m.pendingPublish.backendFor(msg.port), auth, false)
 			}
 			return m, m.refuseConflict(msg.port, fmt.Sprintf("%s: the conflict cleared then returned — try again", msg.hostname))
 		}
@@ -4296,7 +4411,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.takeoverHost = msg.hostname
 		m.pending = msg.port
-		return m, tea.Batch(poofCmd, publishCmd(m.caddyClient(), msg.hostname, m.pendingPublish.label, msg.port, auth, false))
+		return m, tea.Batch(poofCmd, publishCmd(m.caddyClient(), msg.hostname, m.pendingPublish.backendFor(msg.port), auth, false))
 
 	case restoreDoneMsg:
 		// A purge-undo (kata ttfh; design §3.6) finished. Clear the in-flight
@@ -8461,7 +8576,7 @@ func (m model) renderBottom() string {
 		lines = append(lines, helpStyle.Render("   (y: confirm, any other key: cancel)"))
 		return strings.Join(lines, "\n")
 	case entryPublishHostname:
-		return m.promptLine(fmt.Sprintf("publish :%d — Caddy edge's tailnet hostname (short MagicDNS label, default \"caddy\"): ", m.publishPort),
+		return m.promptLine(fmt.Sprintf("publish :%d — Caddy edge's tailnet hostname (short machine name, default \"caddy\"): ", m.publishPort),
 			m.fitField(m.publishInput, ""), "  (enter: save & next, esc: cancel)")
 	case entryPublishDomain:
 		return m.promptLine(fmt.Sprintf("publish :%d — set your public base domain: ", m.publishPort),

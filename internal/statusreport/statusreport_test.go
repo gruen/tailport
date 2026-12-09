@@ -22,6 +22,7 @@ import (
 	"github.com/gruen/tailport/internal/caddyedge"
 	"github.com/gruen/tailport/internal/config"
 	"github.com/gruen/tailport/internal/portscan"
+	"github.com/gruen/tailport/internal/tsserve"
 )
 
 // ansiRe strips ANSI SGR escape sequences for tests that need to reason
@@ -517,7 +518,7 @@ func TestGatherPublishedUnconfiguredSkipsEdge(t *testing.T) {
 		AdminPort:  p,
 		ServerName: "tailport",
 	}}
-	got := gatherPublished(cfg, "host-a.tailnet.ts.net")
+	got := gatherPublished(cfg, tsserve.Tailnet{FQDN: "host-a.tailnet.ts.net"})
 	if got != nil {
 		t.Errorf("gatherPublished() = %+v, want nil when cfg.Caddy.Domain is unconfigured", got)
 	}
@@ -541,7 +542,7 @@ func TestGatherPublishedEmptyFQDNSkipsEdge(t *testing.T) {
 	cfg := config.Config{Caddy: config.CaddyConfig{
 		Domain: "example.com", Hostname: h, AdminPort: p, ServerName: "tailport",
 	}}
-	got := gatherPublished(cfg, "")
+	got := gatherPublished(cfg, tsserve.Tailnet{FQDN: ""})
 	if got != nil {
 		t.Errorf("gatherPublished() = %+v, want nil when fqdn is empty", got)
 	}
@@ -564,7 +565,7 @@ func TestGatherPublishedFiltersToThisMachinesLabel(t *testing.T) {
 	cfg := config.Config{Caddy: config.CaddyConfig{
 		Domain: "example.com", Hostname: h, AdminPort: p, ServerName: "tailport",
 	}}
-	got := gatherPublished(cfg, "host-a.tailnet.ts.net")
+	got := gatherPublished(cfg, tsserve.Tailnet{FQDN: "host-a.tailnet.ts.net"})
 
 	if len(got) != 1 {
 		t.Fatalf("gatherPublished() = %+v, want exactly 1 entry (host-b's route excluded)", got)
@@ -593,7 +594,7 @@ func TestGatherPublishedIgnoresForeignRouteMatchingLabel(t *testing.T) {
 	cfg := config.Config{Caddy: config.CaddyConfig{
 		Domain: "example.com", Hostname: h, AdminPort: p, ServerName: "tailport",
 	}}
-	got := gatherPublished(cfg, "host-a.tailnet.ts.net")
+	got := gatherPublished(cfg, tsserve.Tailnet{FQDN: "host-a.tailnet.ts.net"})
 	if len(got) != 0 {
 		t.Errorf("gatherPublished() = %+v, want empty (foreign non-owned route must be ignored, not reported as published)", got)
 	}
@@ -611,9 +612,60 @@ func TestGatherPublishedDegradesOnUnreachableEdge(t *testing.T) {
 	cfg := config.Config{Caddy: config.CaddyConfig{
 		Domain: "example.com", Hostname: h, AdminPort: p, ServerName: "tailport",
 	}}
-	got := gatherPublished(cfg, "host-a.tailnet.ts.net")
+	got := gatherPublished(cfg, tsserve.Tailnet{FQDN: "host-a.tailnet.ts.net"})
 	if got != nil {
 		t.Errorf("gatherPublished() = %+v, want nil (quiet degrade) when the edge is unreachable", got)
+	}
+}
+
+// TestGatherPublishedTailnetIPAddressing (kata e055): on a tailnet with
+// MagicDNS off (tailnet.addressing auto) `tailport status` reaches the edge
+// exactly as the TUI does -- dialing the edge peer's tailnet IP from the same
+// status read (the fake listens on 127.0.0.1) with Host still
+// <caddy.hostname>:<admin_port> -- and finds THIS machine's routes whichever
+// form they dial, on an edge mixing label-dial and IP-dial routes. With no
+// peer by that name it degrades to nil without touching the network.
+func TestGatherPublishedTailnetIPAddressing(t *testing.T) {
+	mineIP := caddyedge.BuildBackendRoute("ip.example.com", caddyedge.Backend{Label: "host-a", Dial: "100.64.0.9", Port: 3000}, nil)
+	mineLabel := caddyedge.BuildRoute("label.example.com", "host-a", 3001, nil)
+	otherIP := caddyedge.BuildBackendRoute("other.example.com", caddyedge.Backend{Label: "host-b", Dial: "100.64.0.9", Port: 4000}, nil)
+	var hosts []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/config/apps/http/servers/tailport/routes", func(w http.ResponseWriter, r *http.Request) {
+		hosts = append(hosts, r.Host)
+		_ = json.NewEncoder(w).Encode([]caddyedge.Route{mineIP, mineLabel, otherIP})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	_, p := splitTestServerURL(t, srv.URL)
+
+	cfg := config.Config{Caddy: config.CaddyConfig{
+		Domain: "example.com", Hostname: "edge", AdminPort: p, ServerName: "tailport",
+	}}
+	tn := tsserve.Tailnet{
+		FQDN: "host-a.tailnet.ts.net", MagicDNS: false, MagicDNSKnown: true, SelfIPv4: "100.64.0.1",
+		Peers: []tsserve.TailnetPeer{{Name: "edge", Domain: "tailnet.ts.net", IPv4: "127.0.0.1"}},
+	}
+	got := gatherPublished(cfg, tn)
+	want := map[int]Published{3000: {Hostname: "ip.example.com"}, 3001: {Hostname: "label.example.com"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gatherPublished() = %+v, want %+v (host-b's route on the same IP excluded)", got, want)
+	}
+	if wantHost := "edge:" + strconv.Itoa(p); len(hosts) != 1 || hosts[0] != wantHost {
+		t.Errorf("admin request Host = %v, want [%s]", hosts, wantHost)
+	}
+
+	// No tailnet peer named caddy.hostname: quiet nil, and no request made.
+	tn.Peers = nil
+	hosts = nil
+	if got := gatherPublished(cfg, tn); got != nil {
+		t.Errorf("no edge peer: gatherPublished() = %+v, want nil", got)
+	}
+	if _, err := fetchPublished(cfg, tn); !errors.Is(err, caddyedge.ErrEdgeNotOnTailnet) || !strings.Contains(err.Error(), `caddy.hostname "edge"`) {
+		t.Errorf("no edge peer: fetchPublished err = %v, want ErrEdgeNotOnTailnet naming caddy.hostname", err)
+	}
+	if len(hosts) != 0 {
+		t.Errorf("no edge peer must not reach any edge; got requests %v", hosts)
 	}
 }
 
@@ -889,7 +941,7 @@ func TestGatherTunnelsIndependentOfTailscale(t *testing.T) {
 	// clean CI runner.
 	rows, err := gatherFrom(config.Config{}, gatherSources{
 		listPorts:       func() ([]portscan.Port, error) { return []portscan.Port{{Number: 3000, Process: "node"}}, nil },
-		fqdn:            func() (string, error) { return "", errors.New("no tailscaled") },
+		tailnet:         func() (tsserve.Tailnet, error) { return tsserve.Tailnet{}, errors.New("no tailscaled") },
 		tailscaleStatus: status,
 		discoverTunnels: tunnels,
 	})
@@ -955,7 +1007,7 @@ func TestGatherResolvesUnattributedTailnetRows(t *testing.T) {
 			listPorts:       ports,
 			peerAPIPorts:    func() (map[int]bool, error) { return map[int]bool{18954: true}, nil },
 			listenPorts:     func() (map[int]bool, error) { return map[int]bool{443: true}, nil },
-			fqdn:            func() (string, error) { return "", errors.New("no tailscaled") },
+			tailnet:         func() (tsserve.Tailnet, error) { return tsserve.Tailnet{}, errors.New("no tailscaled") },
 			tailscaleStatus: status,
 			discoverTunnels: func(config.Config) []Tunnel { return nil },
 		}

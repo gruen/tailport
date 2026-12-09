@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,15 @@ func freePort(t *testing.T) int {
 // fails on timeout). It registers a t.Cleanup that kills the process and
 // waits for it to exit, logging captured output if the test failed.
 func startCaddy(t *testing.T, cfg any, adminURL string) {
+	t.Helper()
+	startCaddyProbeHost(t, cfg, adminURL, "")
+}
+
+// startCaddyProbeHost is startCaddy with an explicit Host header on the
+// readiness probe (kata e055): an admin API whose admin.origins admits only an
+// edge NAME refuses a probe that says Host: 127.0.0.1:<port>. "" keeps the
+// URL's own host, as startCaddy does.
+func startCaddyProbeHost(t *testing.T, cfg any, adminURL, probeHost string) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -140,7 +150,14 @@ func startCaddy(t *testing.T, cfg any, adminURL string) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		resp, err := probeClient.Get(adminURL + "/config/")
+		probe, err := http.NewRequest(http.MethodGet, adminURL+"/config/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probeHost != "" {
+			probe.Host = probeHost
+		}
+		resp, err := probeClient.Do(probe)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -466,6 +483,165 @@ func TestCaddyIntegration(t *testing.T) {
 			t.Errorf("status after concurrency event = %d, want 200", resp.StatusCode)
 		}
 	})
+}
+
+// TestCaddyIntegrationTailnetIPAddressing (kata e055) proves both IP-addressing
+// hops against a real caddy:
+//
+//   - Admin hop: the admin API's admin.origins admits ONLY the edge's name
+//     ("edge-box:<port>", what the edge image derives from TS_HOSTNAME). The
+//     EdgeClient under IP addressing dials 127.0.0.1 (standing in for the edge
+//     peer's tailnet IP) and is admitted because it sends Host: edge-box:<port>;
+//     the same dial with Host: 127.0.0.1:<port> is refused 403 (the control).
+//   - Backend hop: the backend is a stand-in for Tailscale Serve's Host
+//     routing -- it answers 200 only for Host "<its label>:<port>" and 404s
+//     anything else, including the IP Host (the 6ypk/e055 live evidence). An
+//     IP-dial route reaches it with the label Host; a route whose Host is the
+//     IP gets the 404 (the control). A label-dial route ("localhost", a name
+//     that resolves here) coexists on the same edge, both list under their own
+//     labels, and republishing it under IP addressing PATCHes it in place.
+func TestCaddyIntegrationTailnetIPAddressing(t *testing.T) {
+	skipUnlessCaddy(t)
+
+	adminPort := freePort(t)
+	httpPort := freePort(t)
+	adminAddr := fmt.Sprintf("127.0.0.1:%d", adminPort)
+	adminURL := "http://" + adminAddr
+	httpAddr := fmt.Sprintf("127.0.0.1:%d", httpPort)
+	const edgeName = "edge-box"
+	edgeOrigin := fmt.Sprintf("%s:%d", edgeName, adminPort)
+
+	cfg := map[string]any{
+		"admin": map[string]any{
+			"listen":  adminAddr,
+			"origins": []string{edgeOrigin}, // the NAME only, like the edge image
+		},
+		"apps": map[string]any{
+			"http": map[string]any{
+				"servers": map[string]any{
+					"tailport": map[string]any{
+						"listen":          []string{httpAddr},
+						"automatic_https": map[string]any{"disable": true},
+						"routes":          []any{},
+					},
+				},
+			},
+		},
+	}
+	startCaddyProbeHost(t, cfg, adminURL, edgeOrigin)
+	ctx := context.Background()
+
+	// Admin hop.
+	client, err := EdgeClient(edgeName, adminPort, "tailport", true, func(name string) (string, error) {
+		if name != edgeName {
+			return "", fmt.Errorf("%q is not a machine on this tailnet", name)
+		}
+		return "127.0.0.1", nil
+	})
+	if err != nil {
+		t.Fatalf("EdgeClient: %v", err)
+	}
+	if _, err := client.List(ctx); err != nil {
+		t.Fatalf("List by IP with Host %s: %v (admin.origins should admit the name)", edgeOrigin, err)
+	}
+	bare := &Client{AdminURL: adminURL, ServerName: "tailport"} // IP dial, IP Host
+	if _, err := bare.List(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("control: List with Host %s = %v, want a 403 from admin.origins", adminAddr, err)
+	}
+
+	// Backend hop: a Serve stand-in that routes on Host.
+	var backendPort int
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case fmt.Sprintf("backend-box:%d", backendPort), fmt.Sprintf("localhost:%d", backendPort):
+			w.Header().Set("X-Echo-Host", r.Host)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r) // Serve 404s a Host it has no handler for (an IP, the public name)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	backendPort = backend.Listener.Addr().(*net.TCPAddr).Port
+	get := func(host string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, "http://"+httpAddr+"/", nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request %s: %v", host, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("X-Echo-Host")
+	}
+
+	ipBackend := Backend{Label: "backend-box", Dial: "127.0.0.1", Port: backendPort}
+	if err := client.PublishBackend(ctx, "ipdial.example.com", ipBackend, nil); err != nil {
+		t.Fatalf("PublishBackend (IP dial): %v", err)
+	}
+	if code, echo := get("ipdial.example.com"); code != http.StatusOK || echo != fmt.Sprintf("backend-box:%d", backendPort) {
+		t.Errorf("IP-dial route: status %d, backend saw Host %q; want 200 with backend-box:%d", code, echo, backendPort)
+	}
+	// Control: the same IP dial with the IP as Host (the pre-6ypk shape) 404s.
+	if err := client.Publish(ctx, "iphost.example.com", "127.0.0.1", backendPort, nil); err != nil {
+		t.Fatalf("Publish (IP Host control): %v", err)
+	}
+	if code, _ := get("iphost.example.com"); code != http.StatusNotFound {
+		t.Errorf("control: a route whose Host is the IP got %d, want the stand-in's 404", code)
+	}
+
+	// A label-dial route from "another machine" on the same edge.
+	if err := client.Publish(ctx, "label.example.com", "localhost", backendPort, nil); err != nil {
+		t.Fatalf("Publish (label dial): %v", err)
+	}
+	if code, echo := get("label.example.com"); code != http.StatusOK || echo != fmt.Sprintf("localhost:%d", backendPort) {
+		t.Errorf("label-dial route: status %d, Host %q", code, echo)
+	}
+	routes, err := client.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHost := map[string]RouteInfo{}
+	for _, r := range routes {
+		byHost[r.Hostname] = r
+	}
+	if r := byHost["ipdial.example.com"]; r.Label != "backend-box" || r.Dial != "127.0.0.1" || r.Port != backendPort || !r.Owned {
+		t.Errorf("IP-dial route lists as %+v, want label backend-box dialing 127.0.0.1", r)
+	}
+	if r := byHost["label.example.com"]; r.Label != "localhost" || r.Dial != "localhost" || !r.Owned {
+		t.Errorf("label-dial route lists as %+v, want label localhost dialing localhost", r)
+	}
+
+	// Republish the label-dial route under IP addressing: a PATCH in place, one
+	// route, still reaching the backend with its label Host.
+	if err := client.PublishBackend(ctx, "label.example.com", Backend{Label: "localhost", Dial: "127.0.0.1", Port: backendPort}, nil); err != nil {
+		t.Fatalf("republish label route by IP: %v", err)
+	}
+	routes, _ = client.List(ctx)
+	n := 0
+	for _, r := range routes {
+		if r.Hostname == "label.example.com" {
+			n++
+			if r.Dial != "127.0.0.1" || r.Label != "localhost" {
+				t.Errorf("after republish: %+v, want localhost dialing 127.0.0.1", r)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("routes for label.example.com after republish = %d, want 1", n)
+	}
+	if code, echo := get("label.example.com"); code != http.StatusOK || echo != fmt.Sprintf("localhost:%d", backendPort) {
+		t.Errorf("after republish: status %d, Host %q", code, echo)
+	}
+
+	// Unpublish by label, whatever the route dials.
+	for host, label := range map[string]string{"ipdial.example.com": "backend-box", "label.example.com": "localhost", "iphost.example.com": "127.0.0.1"} {
+		if err := client.Unpublish(ctx, host, label, backendPort); err != nil {
+			t.Errorf("Unpublish %s: %v", host, err)
+		}
+	}
+	if routes, _ := client.List(ctx); len(routes) != 0 {
+		t.Errorf("routes left after unpublish: %+v", routes)
+	}
 }
 
 // TestBootstrapConfigAcceptedByCaddy validates that

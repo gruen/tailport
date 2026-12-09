@@ -6690,7 +6690,7 @@ func TestRequestPublishGuards(t *testing.T) {
 	})
 
 	// FQDN-shaped caddy.hostname on the CONFIGURED path (domain set): refused
-	// with the short-MagicDNS-label guidance (§4d) -- the edge admits only the
+	// with the short-machine-name guidance (§4d) -- the edge admits only the
 	// short name, so an FQDN 403s, and there's no prompt on this path to fix it.
 	t.Run("fqdn hostname refused", func(t *testing.T) {
 		m := base()
@@ -6699,7 +6699,7 @@ func TestRequestPublishGuards(t *testing.T) {
 		if m.mode != entryNone || m.flashLevel != flashError {
 			t.Errorf("fqdn hostname: mode=%v level=%v (want refuse)", m.mode, m.flashLevel)
 		}
-		if !strings.Contains(m.flash, "short MagicDNS label") {
+		if !strings.Contains(m.flash, "short tailnet machine name") {
 			t.Errorf("fqdn hostname refusal should name the short label; flash=%q", m.flash)
 		}
 	})
@@ -8793,7 +8793,7 @@ func TestPublishCmdRoundTrip(t *testing.T) {
 	client := &caddyedge.Client{AdminURL: srv.URL, ServerName: "tailport", HTTPClient: srv.Client()}
 
 	auth := &caddyedge.BasicAuth{User: "admin", Hash: "$2a$10$deadbeefdeadbeefdeadbe"}
-	cmd := publishCmd(client, "app.example.com", "dev-box", 8080, auth, false) // enableServe false: no tailscale
+	cmd := publishCmd(client, "app.example.com", caddyedge.Backend{Label: "dev-box", Port: 8080}, auth, false) // enableServe false: no tailscale
 	msg, ok := cmd().(publishDoneMsg)
 	if !ok || msg.err != nil {
 		t.Fatalf("publish cmd = %#v, want a clean publishDoneMsg", msg)

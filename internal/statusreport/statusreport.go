@@ -185,7 +185,7 @@ func Gather(cfg config.Config) ([]Row, error) {
 			d, err := tsserve.StatusDetail()
 			return d.ListenPorts, err
 		},
-		fqdn:            tsserve.FQDN,
+		tailnet:         tsserve.ReadTailnet,
 		tailscaleStatus: tsserve.Status,
 		discoverTunnels: gatherTunnels,
 	})
@@ -199,9 +199,9 @@ func Gather(cfg config.Config) ([]Row, error) {
 // no ss, lsof, tailscaled or cloudflared required (roborev 5419).
 type gatherSources struct {
 	listPorts       func() ([]portscan.Port, error)
-	peerAPIPorts    func() (map[int]bool, error) // tailscaled's own tailnet listeners; nil = none known
-	listenPorts     func() (map[int]bool, error) // every serve/funnel listen port (tsserve.Detail.ListenPorts); nil = none known
-	fqdn            func() (string, error)
+	peerAPIPorts    func() (map[int]bool, error)    // tailscaled's own tailnet listeners; nil = none known
+	listenPorts     func() (map[int]bool, error)    // every serve/funnel listen port (tsserve.Detail.ListenPorts); nil = none known
+	tailnet         func() (tsserve.Tailnet, error) // one status read: FQDN + addressing facts (kata e055)
 	tailscaleStatus func() ([]int, map[int]int, error)
 	discoverTunnels func(config.Config) []Tunnel
 }
@@ -225,9 +225,10 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 	// Best-effort, mirroring ui.New/fetchFQDN: an unresolved hostname or FQDN
 	// degrades the URL rather than failing the whole report.
 	host, _ := os.Hostname()
-	fqdn, _ := src.fqdn()
+	tn, _ := src.tailnet()
+	fqdn := tn.FQDN
 	tunnels := src.discoverTunnels(cfg)
-	published := gatherPublished(cfg, fqdn)
+	published := gatherPublished(cfg, tn)
 	active, funnel, err := src.tailscaleStatus()
 	if err != nil {
 		// Tailscale state is unavailable, but the tunnels (and any published
@@ -273,11 +274,11 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 func PublicPorts(cfg config.Config) (map[int]bool, error) {
 	ports := map[int]bool{}
 	if cfg.Caddy.Domain != "" {
-		fqdn, err := tsserve.FQDN()
-		if err != nil || shortLabel(fqdn) == "" {
+		tn, err := tsserve.ReadTailnet()
+		if err != nil || shortLabel(tn.FQDN) == "" {
 			return nil, fmt.Errorf("cannot read publish state: this machine's tailnet name is unknown (%v)", err)
 		}
-		published, err := fetchPublished(cfg, fqdn)
+		published, err := fetchPublished(cfg, tn)
 		if err != nil {
 			return nil, fmt.Errorf("cannot read publish state from the Caddy edge: %w", err)
 		}
@@ -349,16 +350,16 @@ func gatherTunnels(cfg config.Config) []Tunnel {
 
 // gatherPublished fetches this machine's Caddy-edge publish routes, or nil
 // when publish is unconfigured (cfg.Caddy.Domain == "") or the machine's
-// short label can't be resolved (fqdn == "", e.g. tailscaled unreachable) --
-// either way, zero cost / zero risk, per this issue's spec. A List failure
-// (edge unreachable, admin API error) degrades quietly to nil rather than
-// failing Gather: a status report must still show serve/funnel rows when the
-// edge can't be reached.
-func gatherPublished(cfg config.Config, fqdn string) map[int]Published {
-	if cfg.Caddy.Domain == "" || shortLabel(fqdn) == "" {
+// short label can't be resolved (tn.FQDN == "", e.g. tailscaled unreachable)
+// -- either way, zero cost / zero risk, per this issue's spec. A List failure
+// (edge unreachable, admin API error, or no tailnet peer for the edge under
+// IP addressing) degrades quietly to nil rather than failing Gather: a status
+// report must still show serve/funnel rows when the edge can't be reached.
+func gatherPublished(cfg config.Config, tn tsserve.Tailnet) map[int]Published {
+	if cfg.Caddy.Domain == "" || shortLabel(tn.FQDN) == "" {
 		return nil
 	}
-	published, err := fetchPublished(cfg, fqdn)
+	published, err := fetchPublished(cfg, tn)
 	if err != nil {
 		return nil
 	}
@@ -368,12 +369,20 @@ func gatherPublished(cfg config.Config, fqdn string) map[int]Published {
 // fetchPublished is gatherPublished's strict core: the same filtered read, but
 // a List failure is returned rather than swallowed. Callers guarantee
 // cfg.Caddy.Domain != "" and a non-empty short label.
-func fetchPublished(cfg config.Config, fqdn string) (map[int]Published, error) {
-	label := shortLabel(fqdn)
+//
+// The edge is reached exactly as the TUI reaches it (kata e055): the same
+// caddyedge.EdgeClient, under the addressing tailnet.addressing resolves to
+// against this status read -- by name with MagicDNS, or by the edge peer's
+// tailnet IP (Host still caddy.hostname:admin_port) without. Route ownership
+// is by label either way, so this machine's routes are found whichever form
+// they dial.
+func fetchPublished(cfg config.Config, tn tsserve.Tailnet) (map[int]Published, error) {
+	label := shortLabel(tn.FQDN)
 
-	client := &caddyedge.Client{
-		AdminURL:   fmt.Sprintf("http://%s:%d", cfg.Caddy.Hostname, cfg.Caddy.AdminPort),
-		ServerName: cfg.Caddy.ServerName,
+	byIP := cfg.TailnetAddressing().Resolve(tn.MagicDNS, tn.MagicDNSKnown) == config.AddressingIP
+	client, err := caddyedge.EdgeClient(cfg.Caddy.Hostname, cfg.Caddy.AdminPort, cfg.Caddy.ServerName, byIP, tn.PeerIPv4)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), caddyListTimeout)
 	defer cancel()

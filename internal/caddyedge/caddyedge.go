@@ -20,12 +20,17 @@
 //   - The upstream to the backend is ALWAYS plain http. There is no scheme
 //     parameter anywhere in this package's public API, so an https-to-backend
 //     route is unrepresentable — the emitted upstream is a bare `dial
-//     "<label>:<port>"` with no transport.tls. Tailscale's WireGuard tunnel
-//     already encrypts the hop; app-layer TLS on it would add nothing.
-//   - The upstream Host header is rewritten to "<label>:<port>", never the
-//     public hostname. Tailscale Serve routes on Host and 404s a public
-//     hostname; this rewrite is a hard functional requirement (verified live
-//     during planning), not a privacy nicety.
+//     "<host>:<port>"` with no transport.tls, where host is the backend's
+//     short tailnet name (MagicDNS addressing) or its tailnet IP (IP
+//     addressing, kata e055). Tailscale's WireGuard tunnel already encrypts
+//     the hop; app-layer TLS on it would add nothing.
+//   - The upstream Host header is rewritten to "<label>:<port>" in EVERY
+//     addressing mode: never the public hostname and never an IP. Tailscale
+//     Serve routes on Host and 404s both a public hostname and a tailnet-IP
+//     Host (verified live during planning and again for e055), so this rewrite
+//     is a hard functional requirement, not a privacy nicety. It is also what
+//     names the backend machine when a route is read back (see backendOf):
+//     only the dial target varies between modes.
 //
 // The exact route JSON below is Caddy's documented admin-API schema. It is
 // exercised here only against in-process httptest fakes; a real `caddy` binary
@@ -41,6 +46,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -107,6 +113,14 @@ var (
 	// already removed by step A, so the honest outcome is "another route now
 	// claims the host — resolve the drift in Caddy".
 	ErrRestoreNameClaimed = errors.New("hostname re-claimed by another route; refusing to restore")
+	// ErrEdgeNotOnTailnet means tailnet IP addressing is in effect (kata e055:
+	// tailnet.addressing ip, or auto on a tailnet with MagicDNS off) and no
+	// peer in `tailscale status` has caddy.hostname as its machine name, so
+	// there is no IP to dial for the edge's admin API. A client built this way
+	// fails every call with it, BEFORE touching the network: tailport refuses
+	// rather than fall through to a DNS lookup of the name, which is exactly
+	// what doesn't work without MagicDNS.
+	ErrEdgeNotOnTailnet = errors.New("caddy edge not found on the tailnet")
 )
 
 // BasicAuth is a single http_basic credential for the edge. Hash is a bcrypt
@@ -236,10 +250,16 @@ type HeaderOps struct {
 // tailport owns it — not the nested handler chain.
 type RouteInfo struct {
 	Hostname string // public host matcher, match[0].host[0]
-	Label    string // backend short MagicDNS label, from the reverse_proxy dial
-	Port     int    // backend port, from the reverse_proxy dial
-	Auth     bool   // an authentication handler is present
-	Owned    bool   // the @id carries the tailport- prefix
+	// Label is the backend machine's short tailnet name. It comes from the
+	// upstream Host rewrite ("<label>:<port>"), which tailport writes in every
+	// addressing mode, so it is the same whether the route dials the name or a
+	// tailnet IP (kata e055); a route without that rewrite falls back to the
+	// dial host. See backendOf.
+	Label string
+	Port  int    // backend port, from the reverse_proxy dial
+	Dial  string // the host the edge actually dials: Label itself, or a tailnet IP
+	Auth  bool   // an authentication handler is present
+	Owned bool   // the @id carries the tailport- prefix
 }
 
 // ConflictKind classifies WHY a Publish returned ErrHostnameConflict, so the UI
@@ -300,9 +320,12 @@ type ConflictInfo struct {
 	Owned bool
 	// ID is the holder's @id ("" for an id-less foreign route).
 	ID string
-	// Label/Port/BackendParseable describe the holder's reverse_proxy dial, when
-	// it has one. BackendParseable is false for a route with no parseable
-	// reverse_proxy backend (a non-proxy foreign route), where Handler names it.
+	// Label/Port/BackendParseable describe the holder's reverse_proxy backend,
+	// when it has one: Label is the machine its Host rewrite names (else its
+	// dial host), Port its dial port -- see backendIdentity, so a holder that
+	// dials a tailnet IP is still named by machine (kata e055).
+	// BackendParseable is false for a route with no parseable reverse_proxy
+	// backend (a non-proxy foreign route), where Handler names it.
 	Label            string
 	Port             int
 	BackendParseable bool
@@ -392,8 +415,9 @@ func ValidHostname(s string) bool {
 // types during the first-run publish assist against the SAME rule
 // ValidHostname applies per-label: a single label like "caddy-on-fly" passes,
 // while blank or dotted/FQDN-shaped input fails -- an FQDN silently 403s the
-// edge's admin API (it admits only its short MagicDNS name), which is exactly
-// the bug class the hostname prompt exists to prevent.
+// edge's admin API (it admits only its short machine name, as the Host header
+// in either addressing mode), which is exactly the bug class the hostname
+// prompt exists to prevent.
 func ValidLabel(label string) bool {
 	if len(label) == 0 || len(label) > 63 {
 		return false
@@ -411,15 +435,55 @@ func ValidLabel(label string) bool {
 	return true
 }
 
+// Backend is the tailnet service a published route proxies to (kata e055).
+//
+// Label is the backend machine's short tailnet name (the first label of its
+// MagicDNS name). It is ALWAYS what the upstream Host header carries
+// ("<label>:<port>"), because Tailscale Serve routes on Host and 404s an IP,
+// and it is what route ownership is keyed on (RouteInfo.Label, Publish,
+// Unpublish, InspectConflict). Owner decision 6ypk: dial by short label, not
+// FQDN, so routes survive a tailnet rename.
+//
+// Dial is the host the edge actually connects to. Empty means Label: the edge
+// resolves the short name through its MagicDNS search domain, which is the
+// pre-e055 route byte for byte. A tailnet IP dials that address directly, for
+// a tailnet without MagicDNS; the Host header stays "<label>:<port>" either
+// way, so only the dial target differs.
+type Backend struct {
+	Label string
+	Dial  string
+	Port  int
+}
+
+// dialHost is the host the edge connects to: Dial, or Label when Dial is
+// unset (MagicDNS name dialing).
+func (b Backend) dialHost() string {
+	if b.Dial != "" {
+		return b.Dial
+	}
+	return b.Label
+}
+
 // BuildRoute constructs the Caddy route object that publishes public hostname
-// to the plain-http tailnet backend "<label>:<port>". auth==nil means no
-// authentication handler; when non-nil, the authentication handler is emitted
-// BEFORE the reverse_proxy handler in the handle chain (order is significant —
-// auth must run first). There is intentionally no scheme parameter: the emitted
-// upstream is always plain http.
+// to the plain-http tailnet backend "<label>:<port>", dialed by name. It is
+// BuildBackendRoute with no Dial override: the MagicDNS-addressing route,
+// unchanged by e055.
 func BuildRoute(hostname, label string, port int, auth *BasicAuth) Route {
+	return BuildBackendRoute(hostname, Backend{Label: label, Port: port}, auth)
+}
+
+// BuildBackendRoute constructs the Caddy route object that publishes public
+// hostname to the plain-http tailnet backend b: the reverse_proxy dials
+// "<b.Dial or b.Label>:<port>" and always rewrites the upstream Host to
+// "<b.Label>:<port>". auth==nil means no authentication handler; when non-nil,
+// the authentication handler is emitted BEFORE the reverse_proxy handler in
+// the handle chain (order is significant — auth must run first). There is
+// intentionally no scheme parameter: the emitted upstream is always plain
+// http.
+func BuildBackendRoute(hostname string, b Backend, auth *BasicAuth) Route {
 	hostname = canonHost(hostname)
-	dial := fmt.Sprintf("%s:%d", label, port)
+	dial := net.JoinHostPort(b.dialHost(), strconv.Itoa(b.Port))
+	host := fmt.Sprintf("%s:%d", b.Label, b.Port)
 
 	var handle []Handler
 	if auth != nil {
@@ -440,9 +504,10 @@ func BuildRoute(hostname, label string, port int, auth *BasicAuth) Route {
 		Handler:   "reverse_proxy",
 		Upstreams: []Upstream{{Dial: dial}},
 		// header_up Host {label}:{port}: Tailscale Serve routes on Host and
-		// would 404 the public hostname. Functional requirement, not a nicety.
+		// would 404 the public hostname, or a tailnet IP when the route dials
+		// one. Functional requirement, not a nicety.
 		Headers: &ProxyHeaders{
-			Request: HeaderOps{Set: map[string][]string{"Host": {dial}}},
+			Request: HeaderOps{Set: map[string][]string{"Host": {host}}},
 		},
 	})
 
@@ -461,8 +526,56 @@ func BuildRoute(hostname, label string, port int, auth *BasicAuth) Route {
 // routes array all tailport computers publishing through this edge write into.
 type Client struct {
 	HTTPClient *http.Client // injectable; nil -> a defaultTimeout default
-	AdminURL   string       // e.g. http://caddy:2019
+	AdminURL   string       // e.g. http://caddy:2019, or http://100.64.0.7:2019 by IP
 	ServerName string       // caddy.server_name, e.g. "tailport"
+	// AdminHost, when set, is the Host header sent on every admin request in
+	// place of AdminURL's host (kata e055). With IP addressing AdminURL dials
+	// the edge's tailnet IP, but the edge's admin.origins allow-list is derived
+	// from its NAME, so the request must still say Host: <name>:<port> or it
+	// is refused with 403. Empty (the MagicDNS case) sends AdminURL's host, as
+	// before.
+	AdminHost string
+	// unresolved, when non-nil, fails every admin call with this error before
+	// any network I/O. EdgeClient sets it when IP addressing can't find the
+	// edge among the tailnet's peers, so a caller that ignores EdgeClient's
+	// error still can't fall through to a DNS lookup of the name.
+	unresolved error
+}
+
+// EdgeClient builds the admin-API client for the edge whose tailnet machine
+// name is hostname (caddy.hostname), on adminPort, for the shared server
+// serverName (kata e055). It is the one constructor the TUI and `tailport
+// status` share, so the two can't address the edge differently.
+//
+// byIP false is MagicDNS addressing, exactly the pre-e055 client:
+// AdminURL http://<hostname>:<adminPort>, resolved by DNS. byIP true is
+// tailnet-IP addressing: peerIP looks hostname up among the tailnet's peers
+// (tsserve.Tailnet.PeerIPv4), AdminURL dials that IP, and AdminHost keeps
+// "<hostname>:<adminPort>" so the edge's name-derived admin.origins still
+// admits the request. A failed lookup returns ErrEdgeNotOnTailnet naming
+// caddy.hostname, alongside a client that fails every call with that same
+// error rather than touching the network.
+func EdgeClient(hostname string, adminPort int, serverName string, byIP bool, peerIP func(string) (string, error)) (*Client, error) {
+	nameHost := net.JoinHostPort(hostname, strconv.Itoa(adminPort))
+	c := &Client{AdminURL: "http://" + nameHost, ServerName: serverName}
+	if !byIP {
+		return c, nil
+	}
+	var ip string
+	var err error
+	if peerIP == nil {
+		err = fmt.Errorf("%q could not be looked up: no tailnet status available", hostname)
+	} else {
+		ip, err = peerIP(hostname)
+	}
+	if err != nil {
+		c.unresolved = fmt.Errorf("%w: caddy.hostname %v (with tailnet IP addressing, "+
+			"tailport finds the edge by machine name in `tailscale status`, not DNS)", ErrEdgeNotOnTailnet, err)
+		return c, c.unresolved
+	}
+	c.AdminURL = "http://" + net.JoinHostPort(ip, strconv.Itoa(adminPort))
+	c.AdminHost = nameHost
+	return c, nil
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -484,6 +597,9 @@ func (c *Client) routesURL() string {
 // and Content-Type on a body, reads a bounded response, and returns the body,
 // status, and the response Etag. Any transport error maps to ErrUnreachable.
 func (c *Client) do(ctx context.Context, method, url string, body []byte, ifMatch string) (respBody []byte, status int, etag string, err error) {
+	if c.unresolved != nil {
+		return nil, 0, "", c.unresolved
+	}
 	var r io.Reader
 	if body != nil {
 		r = bytes.NewReader(body)
@@ -491,6 +607,9 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, ifMatc
 	req, err := http.NewRequestWithContext(ctx, method, url, r)
 	if err != nil {
 		return nil, 0, "", err
+	}
+	if c.AdminHost != "" {
+		req.Host = c.AdminHost // dial the IP in url, but present the edge's name
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -637,7 +756,22 @@ func (c *Client) List(ctx context.Context) ([]RouteInfo, error) {
 //
 // Every mutation carries an If-Match Etag; an HTTP 412 re-reads and re-evaluates
 // (bounded by maxRetries, then ErrConcurrentUpdate).
+//
+// Publish dials the backend by label (MagicDNS addressing); PublishBackend is
+// the general form that can dial a tailnet IP instead.
 func (c *Client) Publish(ctx context.Context, hostname, label string, port int, auth *BasicAuth) error {
+	return c.PublishBackend(ctx, hostname, Backend{Label: label, Port: port}, auth)
+}
+
+// PublishBackend is Publish for an explicit Backend (kata e055). "Same
+// backend" means the same Label and Port, NOT the same dial target: an owned
+// route for this hostname that already names b.Label:b.Port is republished
+// with an idempotent PATCH even if it dials differently (the other addressing
+// mode, or a tailnet IP that has since changed), and the PATCH rewrites its
+// dial to b's. That is what lets a republish move a route between addressing
+// modes, and repair one whose backend IP changed, without a conflict.
+func (c *Client) PublishBackend(ctx context.Context, hostname string, b Backend, auth *BasicAuth) error {
+	label, port := b.Label, b.Port
 	hostname = canonHost(hostname)
 	id := IDFor(hostname)
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -663,7 +797,7 @@ func (c *Client) Publish(ctx context.Context, hostname, label string, port int, 
 				return fmt.Errorf("%w: %q is published to %s:%d, not %s:%d",
 					ErrHostnameConflict, hostname, curLabel, curPort, label, port)
 			}
-			status, body, err := c.mutate(ctx, http.MethodPatch, c.idURL(id), BuildRoute(hostname, label, port, auth), etag)
+			status, body, err := c.mutate(ctx, http.MethodPatch, c.idURL(id), BuildBackendRoute(hostname, b, auth), etag)
 			if err != nil {
 				return err
 			}
@@ -686,7 +820,7 @@ func (c *Client) Publish(ctx context.Context, hostname, label string, port int, 
 		if who := findHostConflict(routes, hostname); who != "" {
 			return fmt.Errorf("%w: %q is already claimed by %s", ErrHostnameConflict, hostname, who)
 		}
-		status, body, err := c.mutate(ctx, http.MethodPost, c.routesURL(), BuildRoute(hostname, label, port, auth), arrEtag)
+		status, body, err := c.mutate(ctx, http.MethodPost, c.routesURL(), BuildBackendRoute(hostname, b, auth), arrEtag)
 		if err != nil {
 			return err
 		}
@@ -1483,14 +1617,15 @@ func parseRoute(r Route) (RouteInfo, bool) {
 	if len(r.Match) == 0 || len(r.Match[0].Host) == 0 {
 		return RouteInfo{}, false
 	}
-	label, port, ok := backendOf(r)
+	b, ok := backendIdentity(r)
 	if !ok {
 		return RouteInfo{}, false
 	}
 	return RouteInfo{
 		Hostname: canonHost(r.Match[0].Host[0]),
-		Label:    label,
-		Port:     port,
+		Label:    b.Label,
+		Port:     b.Port,
+		Dial:     b.Dial,
 		Auth:     hasAuth(r),
 		Owned:    strings.HasPrefix(r.ID, idPrefix),
 	}, true
@@ -1507,13 +1642,68 @@ func hasAuth(r Route) bool {
 }
 
 // backendOf extracts the backend label and port from a route's reverse_proxy
-// dial. ok is false when there is no reverse_proxy handler or its dial doesn't
-// parse as "<label>:<port>".
+// handler; see backendIdentity. ok is false when there is no reverse_proxy
+// handler or its dial doesn't parse as "<host>:<port>". Every ownership,
+// republish, unpublish, conflict and purge-identity check reads the backend
+// through here, so they all agree on which machine a route belongs to.
 func backendOf(r Route) (label string, port int, ok bool) {
+	b, ok := backendIdentity(r)
+	return b.Label, b.Port, ok
+}
+
+// backendIdentity reads a route's backend (kata e055). The PORT and the Dial
+// host come from the first reverse_proxy upstream's dial. The LABEL -- which
+// machine the route belongs to -- comes from the proxy's upstream Host set op
+// when that is a literal "<label>:<port>" for the SAME port as the dial.
+// tailport writes Host = label:port in both addressing modes, so the label
+// reads back identically whether the route dials the name (MagicDNS) or a
+// tailnet IP, and an edge carrying a mix of both forms from different
+// machines lists, conflict-checks and republishes each one under its own
+// machine. It is also what keeps an IP-dial route attributed correctly if that
+// IP later belongs to a different machine (a node removed and re-added): the
+// route still names its own machine in Host, never whoever holds the IP now.
+//
+// A route with no such Host op (a foreign or hand-made route; one whose Host is
+// a Caddy placeholder or disagrees with the dial's port) falls back to the dial
+// host as its label -- all that parsing read before e055. An IP-dial fallback
+// therefore yields an IP "label", which can never equal a machine's short name
+// (it has dots), so such a route is never attributed to any tailport machine.
+func backendIdentity(r Route) (Backend, bool) {
 	for _, h := range r.Handle {
-		if h.Handler == "reverse_proxy" && len(h.Upstreams) > 0 {
-			return splitDial(h.Upstreams[0].Dial)
+		if h.Handler != "reverse_proxy" || len(h.Upstreams) == 0 {
+			continue
 		}
+		dialHost, port, ok := splitDial(h.Upstreams[0].Dial)
+		if !ok {
+			return Backend{}, false
+		}
+		dialHost = strings.TrimSuffix(strings.TrimPrefix(dialHost, "["), "]") // an IPv6 literal
+		label := dialHost
+		if hl, hp, ok := hostHeaderOf(h); ok && hp == port {
+			label = hl
+		}
+		return Backend{Label: label, Dial: dialHost, Port: port}, true
+	}
+	return Backend{}, false
+}
+
+// hostHeaderOf returns the "<label>:<port>" a reverse_proxy handler's upstream
+// Host set op carries. ok is false when there is no Host set op, it doesn't
+// hold exactly one value, the value is a Caddy placeholder ("{...}", resolved
+// per request, so not a fixed machine name), or it doesn't parse as
+// host:port. Header names are case-insensitive, so the key is matched that way.
+func hostHeaderOf(h Handler) (label string, port int, ok bool) {
+	if h.Headers == nil {
+		return "", 0, false
+	}
+	for k, v := range h.Headers.Request.Set {
+		if !strings.EqualFold(k, "Host") {
+			continue
+		}
+		if len(v) != 1 || v[0] == "" || strings.ContainsAny(v[0], "{}") {
+			return "", 0, false
+		}
+		return splitDial(v[0])
 	}
 	return "", 0, false
 }

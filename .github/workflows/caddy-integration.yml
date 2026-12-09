@@ -85,7 +85,9 @@ jobs:
       - name: caddy integration test (verbose)
         # Re-runs just the real-caddy assertions with -v -count=1 so the CI
         # log shows explicit PASS lines for each subtest (Host rewrite,
-        # basic_auth 401/200, idempotent PATCH republish, DELETE, and the
+        # basic_auth 401/200, idempotent PATCH republish, DELETE, the e055
+        # tailnet-IP addressing hops -- TestCaddyIntegrationTailnetIPAddressing,
+        # matched by the TestCaddyIntegration prefix -- and the
         # bootstrap-caddy.json validate) -- proof this job actually exercised
         # them for real, not just that the `test` step above stayed green.
         run: go test ./internal/caddyedge/ -run 'TestCaddyIntegration|TestBootstrapConfigAcceptedByCaddy' -v -count=1
