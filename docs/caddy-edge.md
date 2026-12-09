@@ -74,6 +74,19 @@ anything else. The Fly recipe in §§1–7 is one concrete way to satisfy them;
 [Self-hosting / other providers](#self-hosting--other-providers) is the same
 five requirements on a box you manage.
 
+### Won't work on
+
+Platforms whose public ingress is an HTTP(S) proxy that terminates TLS, or that
+hand you a random public TCP port, cannot satisfy requirement 1: Caddy never
+sees the raw handshake on `:80`/`:443`, so ACME `HTTP-01` issuance and
+dynamic publish break. A platform with no TUN device or `NET_ADMIN` also fails
+requirement 2. Checked against each platform's own documentation (details,
+sources, and date in the [compatibility
+table](#platform-compatibility-checked-2026-12-09)): **Heroku, Google Cloud
+Run, AWS App Runner, Netlify, Render, Railway, Koyeb, and DigitalOcean App
+Platform** do not meet the contract. Use a VPS or any host where you control
+the network, as in [Self-hosting / other providers](#self-hosting--other-providers).
+
 ## 1. Tailscale ACL and auth key
 
 **Order matters here: the ACL change goes first.** Tailscale won't let a
@@ -567,11 +580,38 @@ docker run -d --name tailport-edge \
   tailport-edge
 ```
 
+The same thing as a compose file: [`docker-compose.yml`](../packaging/caddy-edge/docker-compose.yml)
+(`cd packaging/caddy-edge`, `export TS_AUTHKEY=tskey-auth-...` or put it in a
+gitignored `.env`, then `docker compose up -d --build`). It reads `TS_AUTHKEY`
+from the environment and refuses to start without it; it never holds the key.
+
 The admin port is deliberately **not** published: it is exposed tailnet-only by
 `tailscale serve` inside the container. `-e TS_AUTHKEY=...` on the command line
 lands in your shell history and `docker inspect`; for anything beyond a trial
 use `--env-file` (mode 0600, never committed) or your orchestrator's secrets.
 Follow progress with `docker logs -f tailport-edge`.
+
+### Platform compatibility (checked 2026-12-09)
+
+Each row is a reading of the platform's own documentation on 2026-12-09, not a
+test; platforms change, so re-check before relying on one. "Fails" means the
+docs say so; "unclear" means the docs fetched were silent and the cell says what
+was found. Tailscale's userspace-networking mode needs no TUN device, but the
+edge image does not support it (out of scope here; a possible follow-up, and the
+docs fetched don't say whether `tailscale serve` inbound works in that mode).
+
+| Platform | Verdict | Why (requirement) | Source |
+| -------- | ------- | ----------------- | ------ |
+| Netlify | Fails | Netlify Server runs a Node.js app on a platform-assigned `PORT`; no container images (1, 2). Disk persistence not documented | [get started](https://docs.netlify.com/build/server/get-started/), [limits](https://docs.netlify.com/build/server/limits/) |
+| Render | Fails | Load balancer terminates TLS; one HTTP port per web service (1). TUN/capabilities not documented; persistent disks exist | [web services](https://render.com/docs/web-services) |
+| Railway | Fails | Public HTTP is via the edge proxy; the TCP proxy assigns its own port, "must be used when connecting" (1). TUN: docs silent, Railway's own Tailscale template runs userspace mode "no `/dev/net/tun` needed". Volumes exist | [TCP proxy](https://docs.railway.com/networking/tcp-proxy), [public networking](https://docs.railway.com/networking/public-networking), [volumes](https://docs.railway.com/reference/volumes), [template](https://railway.com/deploy/tailscale-subnet-router) |
+| Heroku | Fails | Router terminates TLS, "TCP Routing" not supported (1); no `/dev/net/tun` per Tailscale's Heroku page (2); ephemeral filesystem, volumes unsupported (5) | [HTTP routing](https://devcenter.heroku.com/articles/http-routing), [Tailscale on Heroku](https://tailscale.com/kb/1107/heroku), [container runtime](https://devcenter.heroku.com/articles/container-registry-and-runtime) |
+| DigitalOcean App Platform | Fails | "App Platform does not support volumes" (5); gVisor sandbox. Raw public TCP on 80/443: unclear (docs show only HTTP/HTTP2 routing) | [limits](https://docs.digitalocean.com/products/app-platform/details/limits/) |
+| Google Cloud Run | Fails | TLS terminated by Cloud Run, HTTP/1, gRPC, h2c only (1); no capability changes, no `--privileged` equivalent (2); in-memory filesystem (5) | [container contract](https://docs.cloud.google.com/run/docs/container-contract) |
+| AWS App Runner | Fails | Terminates TLS, redirects HTTP to HTTPS, HTTP/1.x to the container (1). Closed to new customers. TUN/storage: not found | [what is App Runner](https://docs.aws.amazon.com/apprunner/latest/dg/what-is-apprunner.html), [infrastructure security](https://docs.aws.amazon.com/apprunner/latest/dg/security-infrastructure.html) |
+| Koyeb | Fails | Public HTTP ports are Koyeb-served; the TCP proxy port is "randomly generated" and in public preview (1). Privileged mode and volumes exist, but whether `/dev/net/tun` is available is unclear | [exposing](https://www.koyeb.com/docs/build-and-deploy/exposing-your-service), [TCP proxy](https://www.koyeb.com/docs/run-and-scale/tcp-proxy), [services](https://www.koyeb.com/docs/reference/services) |
+| Northflank | Unclear | "Only HTTP and HTTP/2 ports can be publicly exposed"; raw TCP needs a separate Layer 4 load balancer, and the page doesn't say whether it can use 80/443. TUN/capabilities: not found | [configure ports](https://northflank.com/docs/v1/application/network/configure-ports) |
+| VPS / full VM (Hetzner Cloud, DigitalOcean Droplets, Linode/Akamai, AWS Lightsail, Oracle Cloud free tier) | Should work, untested | A full VM gives you the public IP, raw `:80`/`:443`, `/dev/net/tun`, `NET_ADMIN`, and a disk by construction. Not tested on any of these; confirm the provider's firewall allows 80/443 | n/a (not individually checked) |
 
 Two Fly-specific warnings in this runbook simply don't apply off Fly:
 

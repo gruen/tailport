@@ -1,0 +1,35 @@
+# docker-compose.yml -- the tailport Caddy edge on any host that can run
+# containers with a TUN device. Equivalent to the `docker run` block in
+# docs/caddy-edge.md ("Self-hosting / other providers").
+#
+#   cd packaging/caddy-edge
+#   export TS_AUTHKEY=tskey-auth-...     # or put TS_AUTHKEY=... in a gitignored
+#                                        # ./.env (mode 0600) -- never in this file
+#   docker compose up -d --build
+#   docker compose logs -f edge
+#
+# TS_AUTHKEY is interpolated from the environment / .env, never a literal here.
+# The Caddy admin port is deliberately NOT published: entrypoint.sh exposes it
+# tailnet-only via `tailscale serve`.
+services:
+  edge:
+    build: .
+    container_name: tailport-edge
+    restart: unless-stopped
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - tailport-edge-data:/data
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY (tagged, reusable, non-ephemeral key) in the environment or a gitignored .env}
+      # Must match tailport's caddy.hostname / caddy.admin_port (defaults shown).
+      TS_HOSTNAME: ${TS_HOSTNAME:-caddy}
+      CADDY_ADMIN_PORT: ${CADDY_ADMIN_PORT:-2019}
+
+volumes:
+  tailport-edge-data:
