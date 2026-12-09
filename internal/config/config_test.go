@@ -233,7 +233,7 @@ func TestFreshSeedIncludesCaddyBlockAndComments(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"Tailnet name of the Caddy edge node",
+		"Tailnet machine name of the Caddy edge node",
 		"Public base domain used to build publish hostnames",
 		"Name of the shared Caddy JSON HTTP server under apps.http.servers",
 		"Port of the Caddy admin API on the edge",
@@ -922,7 +922,7 @@ func TestSaveCaddyHostnameMergePreservesForeignContent(t *testing.T) {
 	// The self-documenting caddy comments are present (applyCaddyComments is
 	// re-applied on the merged tree, matching Save's invariant).
 	for _, want := range []string{
-		"Tailnet name of the Caddy edge node",
+		"Tailnet machine name of the Caddy edge node",
 		"Public base domain used to build publish hostnames",
 	} {
 		if !strings.Contains(text, want) {

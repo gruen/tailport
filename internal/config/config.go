@@ -70,10 +70,13 @@ type CloudflareBinding struct {
 // the saved config -- see applyDefaults and the comment on Save -- so a new
 // user sees the available knobs (and what they mean) without reading docs.
 type CaddyConfig struct {
-	// Hostname is the tailnet name of the Caddy edge node; tailport reaches
-	// its admin API here. Use the short MagicDNS label (e.g. "caddy"), not an
-	// FQDN -- the edge admits only its short name, so an FQDN silently 403s
-	// (and publishing rejects one). Defaults to "caddy".
+	// Hostname is the edge node's tailnet machine name; tailport reaches its
+	// admin API here. Use the short name (e.g. "caddy"), not an FQDN -- the
+	// edge admits only its short name, so an FQDN silently 403s (and
+	// publishing rejects one). With MagicDNS names (tailnet.addressing) it is
+	// resolved by DNS; with tailnet IPs it is looked up among the peers in
+	// `tailscale status` instead, and the admin request still carries it as
+	// the Host header (kata e055). Defaults to "caddy".
 	Hostname string `yaml:"hostname"`
 	// Domain is the public base domain used to build publish hostnames.
 	// Blank (the default) means publishing is unconfigured: no safe
@@ -227,6 +230,103 @@ func (c Config) PauseWarnings() []string {
 	return w
 }
 
+// Addressing is the tailnet.addressing knob (kata e055): how tailport
+// addresses other machines on the tailnet. Owner decision 2026-12-09: detect
+// and choose, prefer MagicDNS, behind a config knob.
+type Addressing string
+
+const (
+	// AddressingAuto (the default) uses MagicDNS names when the tailnet has
+	// MagicDNS on, and tailnet IPs when it is off. If tailscale doesn't say
+	// either way, it keeps names (prefer MagicDNS).
+	AddressingAuto Addressing = "auto"
+	// AddressingMagicDNS always uses MagicDNS names: tailport's behavior
+	// before e055.
+	AddressingMagicDNS Addressing = "magicdns"
+	// AddressingIP always uses tailnet IPs.
+	AddressingIP Addressing = "ip"
+)
+
+// ParseAddressing parses a tailnet.addressing value, case-insensitively and
+// ignoring surrounding whitespace. Blank is the default (AddressingAuto, ok).
+// Anything other than auto/magicdns/ip returns AddressingAuto with ok=false;
+// callers treat it as auto and surface it (Config.AddressingWarnings), the
+// same fall-back-and-warn shape as ParseAutoPause.
+func ParseAddressing(v string) (a Addressing, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", string(AddressingAuto):
+		return AddressingAuto, true
+	case string(AddressingMagicDNS):
+		return AddressingMagicDNS, true
+	case string(AddressingIP):
+		return AddressingIP, true
+	default:
+		return AddressingAuto, false
+	}
+}
+
+// Resolve turns the knob into the EFFECTIVE choice for this session, given
+// what `tailscale status` reported: magicDNS is CurrentTailnet.MagicDNSEnabled
+// and known says whether status reported it at all. The result is always
+// AddressingMagicDNS (dial names) or AddressingIP (dial tailnet IPs), never
+// AddressingAuto. This is the ONE place auto is decided (kata e055): resolve
+// it once per session and have everything read that one value. Tailnet-URL
+// IP fallback (kata 690y) reuses it.
+//
+// auto keeps names when MagicDNS is on, and also when it is unknown: an
+// older tailscaled that doesn't report the flag behaves exactly as before
+// e055. Only a tailnet that positively reports MagicDNS off gets IPs.
+func (a Addressing) Resolve(magicDNS, known bool) Addressing {
+	switch a {
+	case AddressingIP:
+		return AddressingIP
+	case AddressingMagicDNS:
+		return AddressingMagicDNS
+	default: // auto, and any unparsed value (ParseAddressing maps those to auto)
+		if known && !magicDNS {
+			return AddressingIP
+		}
+		return AddressingMagicDNS
+	}
+}
+
+// TailnetConfig holds tailport-wide tailnet settings (kata e055). It is
+// top-level rather than under caddy: because more than the Caddy edge reads
+// it (the tailnet-URL sibling, kata 690y). Like the other blocks it is ALWAYS
+// present in the saved config (see Save and applyTailnetComments) so the knob
+// is discoverable.
+type TailnetConfig struct {
+	// Addressing is "auto" (default), "magicdns" or "ip"; see Addressing.
+	// Invalid text falls back to auto with a warning (AddressingWarnings).
+	Addressing string `yaml:"addressing"`
+}
+
+// applyDefaults fills the default when the key is absent or blank.
+func (t *TailnetConfig) applyDefaults() {
+	if strings.TrimSpace(t.Addressing) == "" {
+		t.Addressing = string(AddressingAuto)
+	}
+}
+
+// TailnetAddressing returns the parsed tailnet.addressing knob: AddressingAuto
+// for a blank or unrecognized value. Pass it through Addressing.Resolve with
+// the session's MagicDNS detection to get the effective choice.
+func (c Config) TailnetAddressing() Addressing {
+	a, _ := ParseAddressing(c.Tailnet.Addressing)
+	return a
+}
+
+// AddressingWarnings lists an unrecognized tailnet.addressing value as a
+// human-readable line (empty when it parses). That value is already being
+// treated as auto by TailnetAddressing; the TUI shows it once as a toast,
+// alongside PauseWarnings.
+func (c Config) AddressingWarnings() []string {
+	if _, ok := ParseAddressing(c.Tailnet.Addressing); !ok {
+		return []string{fmt.Sprintf("tailnet.addressing %q is not auto, magicdns or ip; using auto", c.Tailnet.Addressing)}
+	}
+	return nil
+}
+
 // Config is the persisted per-port registry, plus display preferences.
 type Config struct {
 	Ports map[int]PortMeta `yaml:"ports"`
@@ -234,6 +334,11 @@ type Config struct {
 	// in the saved file with its default + an explanatory comment -- see
 	// ServeConfig and applyServeComments.
 	Serve ServeConfig `yaml:"serve"`
+	// Tailnet holds tailport-wide tailnet settings (kata e055): how other
+	// tailnet machines are addressed. Always present in the saved file with
+	// its default + an explanatory comment -- see TailnetConfig and
+	// applyTailnetComments.
+	Tailnet TailnetConfig `yaml:"tailnet"`
 	// Caddy holds the publish-via-Caddy-edge settings (kata v1z5). Always
 	// present in the saved file with defaults + explanatory comments --
 	// see CaddyConfig and applyCaddyComments.
@@ -339,6 +444,7 @@ func Default() Config {
 	cfg := Config{Ports: map[int]PortMeta{22: {Locked: true}}}
 	cfg.Caddy.applyDefaults()
 	cfg.Serve.applyDefaults()
+	cfg.Tailnet.applyDefaults()
 	t := true
 	cfg.StickyHeader = &t
 	return cfg
@@ -395,6 +501,9 @@ func Load(override string) (Config, error) {
 	// Likewise a file from before p2r5 has no serve: block; it gets the 5s
 	// default in memory and the commented block on the next Save.
 	cfg.Serve.applyDefaults()
+	// And a file from before e055 has no tailnet: block: auto in memory, the
+	// commented block on the next Save.
+	cfg.Tailnet.applyDefaults()
 	// A pre-existing config file from before k4cj has no sticky_header key at
 	// all, which unmarshals to a nil pointer here -- same as an explicit
 	// `sticky_header: null`. Normalize that to true (the default) rather than
@@ -459,6 +568,7 @@ func Load(override string) (Config, error) {
 func (c Config) Save() error {
 	c.Caddy.applyDefaults()
 	c.Serve.applyDefaults()
+	c.Tailnet.applyDefaults()
 	// Cloudflared.Domain is IGNORED (kata p7c5) -- see its doc comment. c is
 	// a value receiver, so clearing it here is local to THIS copy: an old
 	// config's on-disk `cloudflared.domain: <anything>` still loads fine
@@ -490,6 +600,7 @@ func (c Config) Save() error {
 	applyCaddyComments(&root)
 	applyCloudflaredComments(&root)
 	applyServeComments(&root)
+	applyTailnetComments(&root)
 	applyStickyHeaderComment(&root)
 	data, err := yaml.Marshal(&root)
 	if err != nil {
@@ -914,7 +1025,9 @@ func applyCaddyComments(root *yaml.Node) {
 		return
 	}
 	setKeyHeadComment(caddy, "hostname",
-		"Tailnet name of the Caddy edge node; tailport reaches its admin API\nhere. Use the short MagicDNS label, not an FQDN.")
+		"Tailnet machine name of the Caddy edge node; tailport reaches its admin\n"+
+			"API here. Use the short name, not an FQDN. Without MagicDNS (see\n"+
+			"tailnet.addressing) it is looked up in `tailscale status`, not DNS.")
 	setKeyHeadComment(caddy, "domain",
 		"\nPublic base domain used to build publish hostnames. Point its DNS\n"+
 			"(typically a wildcard) at the public Caddy edge before publishing.")
@@ -972,6 +1085,25 @@ func applyServeComments(root *yaml.Node) {
 			"duration (5s, 2m), or 0 / off to disable. Per-port override:\n"+
 			"ports.<n>.auto_pause. Never touches :22, locked ports, or ports with\n"+
 			"funnel, publish or a tunnel. Default 5s.")
+}
+
+// applyTailnetComments sets the explanatory head comments on the tailnet: key
+// and its addressing knob (kata e055), re-applied on every Save like the other
+// blocks' comments.
+func applyTailnetComments(root *yaml.Node) {
+	setKeyHeadComment(root, "tailnet",
+		"\nTailnet-wide settings.")
+	tn := mappingValueNode(root, "tailnet")
+	if tn == nil {
+		return
+	}
+	setKeyHeadComment(tn, "addressing",
+		"How tailport reaches other tailnet machines for Caddy edge publishing\n"+
+			"(the edge's admin API, and the edge's hop back to this machine):\n"+
+			"auto uses MagicDNS names when the tailnet has MagicDNS on and tailnet\n"+
+			"IPs when it is off; magicdns always uses names; ip always uses IPs.\n"+
+			"Names survive a tailnet rename; an IP changes if a machine is removed\n"+
+			"and re-added. Default auto.")
 }
 
 // applyStickyHeaderComment sets the explanatory head comment on the

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -495,21 +496,148 @@ func funnelError(cmd string, err error, out []byte) error {
 // FQDN returns this node's fully-qualified MagicDNS name (e.g.
 // "host.tailnet.ts.net"), used to build the public funnel URL shown in the
 // confirm. Falls back to an empty string on error; callers degrade to a
-// hostless URL rather than failing the whole refresh.
+// hostless URL rather than failing the whole refresh. A caller that also needs
+// the MagicDNS flag, this node's tailnet IP or a peer's IP should call
+// ReadTailnet instead, which reads all of them from the SAME status call.
 func FQDN() (string, error) {
+	t, err := ReadTailnet()
+	return t.FQDN, err
+}
+
+// Tailnet is the slice of `tailscale status --json` tailport needs to address
+// tailnet machines (kata e055): this node's MagicDNS name and tailnet IPv4,
+// whether the tailnet has MagicDNS on, and every peer's short name and IPv4.
+// It comes from ONE status call (ReadTailnet), read once per session.
+type Tailnet struct {
+	// FQDN is Self.DNSName without its trailing dot ("host.tailnet.ts.net").
+	FQDN string
+	// MagicDNS is CurrentTailnet.MagicDNSEnabled. MagicDNSKnown is false when
+	// status didn't report it (no CurrentTailnet, or no flag in it), in which
+	// case config.Addressing.Resolve keeps MagicDNS names.
+	MagicDNS      bool
+	MagicDNSKnown bool
+	// SelfIPv4 is this node's tailnet IPv4 (the IPv4 entry of
+	// Self.TailscaleIPs), "" if it has none.
+	SelfIPv4 string
+	// Peers is every peer with a machine name, in status order.
+	Peers []TailnetPeer
+}
+
+// TailnetPeer is one peer from `tailscale status --json`: its short machine
+// name (the first label of Peer.DNSName), the rest of that name (its tailnet's
+// domain, e.g. "tailnet.ts.net"), and its tailnet IPv4 ("" if none).
+type TailnetPeer struct {
+	Name   string
+	Domain string
+	IPv4   string
+}
+
+// ReadTailnet runs `tailscale status --json` once and parses it into a
+// Tailnet. It replaces the status read FQDN used to do by itself, so a caller
+// that needs FQDN plus addressing facts pays for one shell-out, not several.
+func ReadTailnet() (Tailnet, error) {
 	out, err := exec.Command("tailscale", "status", "--json").Output()
 	if err != nil {
-		return "", fmt.Errorf("tailscale status: %w", err)
+		return Tailnet{}, fmt.Errorf("tailscale status: %w", err)
+	}
+	return parseTailnet(out)
+}
+
+// parseTailnet is ReadTailnet's pure half, split out so tests drive it with
+// status fixtures instead of a live tailscaled.
+func parseTailnet(out []byte) (Tailnet, error) {
+	type node struct {
+		DNSName      string   `json:"DNSName"`
+		TailscaleIPs []string `json:"TailscaleIPs"`
 	}
 	var s struct {
-		Self struct {
-			DNSName string `json:"DNSName"`
-		} `json:"Self"`
+		Self           node `json:"Self"`
+		CurrentTailnet *struct {
+			MagicDNSEnabled *bool `json:"MagicDNSEnabled"`
+		} `json:"CurrentTailnet"`
+		Peer map[string]node `json:"Peer"`
 	}
 	if err := json.Unmarshal(out, &s); err != nil {
-		return "", fmt.Errorf("parsing status: %w", err)
+		return Tailnet{}, fmt.Errorf("parsing status: %w", err)
 	}
-	return strings.TrimSuffix(s.Self.DNSName, "."), nil
+	t := Tailnet{
+		FQDN:     strings.TrimSuffix(s.Self.DNSName, "."),
+		SelfIPv4: firstIPv4(s.Self.TailscaleIPs),
+	}
+	if s.CurrentTailnet != nil && s.CurrentTailnet.MagicDNSEnabled != nil {
+		t.MagicDNS = *s.CurrentTailnet.MagicDNSEnabled
+		t.MagicDNSKnown = true
+	}
+	// Peer is a map keyed by node key; sort the keys so the slice (and any
+	// "which peer matched" outcome) is deterministic across runs.
+	keys := make([]string, 0, len(s.Peer))
+	for k := range s.Peer {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		p := s.Peer[k]
+		name, domain := splitDNSName(p.DNSName)
+		if name == "" {
+			continue
+		}
+		t.Peers = append(t.Peers, TailnetPeer{Name: name, Domain: domain, IPv4: firstIPv4(p.TailscaleIPs)})
+	}
+	return t, nil
+}
+
+// ShortName returns the first label of a MagicDNS name ("host" from
+// "host.tailnet.ts.net."), "" for an empty name. This is a machine's short
+// tailnet name, the same derivation the publish path uses for this node's
+// backend label.
+func ShortName(dnsName string) string {
+	name, _ := splitDNSName(dnsName)
+	return name
+}
+
+// splitDNSName splits a MagicDNS name into its first label and the rest
+// ("host", "tailnet.ts.net"), dropping a trailing dot.
+func splitDNSName(dnsName string) (name, domain string) {
+	parts := strings.SplitN(strings.TrimSuffix(dnsName, "."), ".", 2)
+	if len(parts) == 2 {
+		return parts[0], parts[1]
+	}
+	return parts[0], ""
+}
+
+// firstIPv4 returns the first IPv4 address in ips, or "" when there is none.
+func firstIPv4(ips []string) string {
+	for _, s := range ips {
+		if a, err := netip.ParseAddr(s); err == nil && a.Is4() {
+			return a.String()
+		}
+	}
+	return ""
+}
+
+// PeerIPv4 returns the tailnet IPv4 of the peer whose short machine name
+// (first label of its DNSName) equals name, case-insensitively, on THIS
+// node's own tailnet. A node shared in from another tailnet lives under that
+// tailnet's domain and is skipped even when its short name matches, the same
+// way a MagicDNS short-name lookup searches only this tailnet's domain. A miss
+// (no such machine, or one without a tailnet IPv4) is an error naming name;
+// the caller adds which config key it came from.
+func (t Tailnet) PeerIPv4(name string) (string, error) {
+	want := strings.ToLower(strings.TrimSpace(name))
+	_, selfDomain := splitDNSName(t.FQDN)
+	for _, p := range t.Peers {
+		if strings.ToLower(p.Name) != want {
+			continue
+		}
+		if selfDomain != "" && !strings.EqualFold(p.Domain, selfDomain) {
+			continue
+		}
+		if p.IPv4 == "" {
+			return "", fmt.Errorf("%q has no tailnet IPv4 address", name)
+		}
+		return p.IPv4, nil
+	}
+	return "", fmt.Errorf("%q is not a machine on this tailnet", name)
 }
 
 // PeerAPIPorts returns the ports tailscaled itself listens on, on the node's
