@@ -80,6 +80,8 @@ ConflictInfo{                 // as shipped in qfbf
     Handler    string         // first handler name, for naming a non-proxy foreign route
 }
 ```
+**Addendum (kata e055, tailnet IP addressing).** A route may now dial its backend by tailnet IP instead of by label, so `Label` no longer comes from the dial. It comes from the reverse_proxy's upstream `Host` set op (`<label>:<port>`, which tailport writes in both addressing modes), falling back to the dial host only for a route with no such op (foreign/hand-made; see `caddyedge.backendIdentity`). `Port` is still the dial's. Every identity check here (Publish/Unpublish's same-backend test, `InspectConflict`, the owned purge pin in `PurgeExpect.matches`, the cross-machine discriminator) therefore compares machine name and port, never the dial target: an edge that mixes label-dial and IP-dial routes from different machines classifies each by its own machine; republishing the same label:port in the other mode is an idempotent PATCH, not a conflict; and an IP-dial route whose IP has since passed to another machine is still that original machine's, never the new holder's.
+
 It deliberately carries **no** capture bytes / array index / etag: capture and the delete are `PurgeConflict`'s job on its own fresh read (§3.2, review r1-F9 — a classify-time index/etag is a TOCTOU trap), which keeps the classifier lean and free of any raw-storage dependency.
 
 **It must do TWO reads (review r2-M1 — the hijacked-`@id` hole):**

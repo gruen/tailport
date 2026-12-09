@@ -395,6 +395,44 @@ A value that is neither a duration, `0` nor `off` is treated as the default
 (5s globally, inherit per port) and the TUI shows a one-time warning toast
 naming it; it never stops tailport from starting.
 
+### Tailnet addressing
+
+A `tailnet:` block holds one setting, `addressing` (default `auto`): how
+tailport reaches other machines on your tailnet. Today it governs the
+[Caddy edge publish path](#publishing-to-the-public-internet-caddy-edge) (`d`):
+how tailport reaches the edge's admin API, and how the edge reaches this
+machine. Tailnet URLs for served ports still use the machine name.
+
+```yaml
+tailnet:
+    # How tailport reaches other tailnet machines for Caddy edge publishing
+    # (the edge's admin API, and the edge's hop back to this machine):
+    # auto uses MagicDNS names when the tailnet has MagicDNS on and tailnet
+    # IPs when it is off; magicdns always uses names; ip always uses IPs.
+    # Names survive a tailnet rename; an IP changes if a machine is removed
+    # and re-added. Default auto.
+    addressing: auto
+```
+
+- **`auto`** — MagicDNS names when your tailnet has MagicDNS on (or tailscale
+  doesn't say), tailnet IPs when it reports MagicDNS off. tailport reads this
+  once at startup from `tailscale status`.
+- **`magicdns`** — always names: the edge dials `<machine>:<port>` and tailport
+  reaches the edge at `http://<caddy.hostname>:<admin_port>`. This is how
+  publishing worked before this setting existed.
+- **`ip`** — always tailnet IPs: the edge dials this machine's tailnet IPv4,
+  and tailport dials the edge's tailnet IPv4, found by `caddy.hostname` in
+  `tailscale status`.
+
+Only the address that gets dialed changes. Both requests still carry the
+machine name in their `Host` header, because Tailscale Serve answers 404 to
+an IP there and the edge's admin API admits only its own name. Routes are
+still tracked by machine name, so routes published in either mode, from any
+tailport machine sharing the edge, are listed and managed correctly, and
+republishing a route moves it to the current mode in place. A value other than
+`auto`, `magicdns` or `ip` is treated as `auto`, and the TUI shows a one-time
+warning toast naming it.
+
 ### Status markers
 
 A top-level `markers` key (or the `--markers` flag, which wins for that run
@@ -472,8 +510,9 @@ knobs are discoverable without reading docs:
 
 ```yaml
 caddy:
-    # Tailnet name of the Caddy edge node; tailport reaches its admin API
-    # here. Use the short MagicDNS label, not an FQDN.
+    # Tailnet machine name of the Caddy edge node; tailport reaches its admin
+    # API here. Use the short name, not an FQDN. Without MagicDNS (see
+    # tailnet.addressing) it is looked up in `tailscale status`, not DNS.
     hostname: caddy
 
     # Public base domain used to build publish hostnames. Point its DNS
@@ -495,12 +534,15 @@ caddy:
 ```
 
 - **`hostname`** (default `caddy`) — the edge's own private tailnet identity,
-  used only so tailport can find its admin API at
-  `http://<hostname>:<admin_port>`. Use the short MagicDNS label, **not** an
-  FQDN — the edge admits only its short name, so an FQDN silently 403s. It has
-  nothing to do with any published route's public hostname (e.g.
-  `app.example.com`): private edge identity and public route identity are
-  deliberately separate.
+  its machine name, used only so tailport can find its admin API at
+  `http://<hostname>:<admin_port>`. Use the short name, **not** an FQDN — the
+  edge admits only its short name, so an FQDN silently 403s. Without MagicDNS
+  (see [Tailnet addressing](#tailnet-addressing)) tailport finds this name in
+  `tailscale status` and dials the edge's tailnet IP, still sending the name as
+  the `Host` header; if no machine on the tailnet has that name, publishing is
+  refused with a message naming `caddy.hostname`. It has nothing to do with any
+  published route's public hostname (e.g. `app.example.com`): private edge
+  identity and public route identity are deliberately separate.
 - **`domain`** (default `""`) — the public base domain publish hostnames are
   built from. Blank doesn't block publishing: pressing `d` captures the domain
   inline and saves it before continuing, and until it's set the background
@@ -597,7 +639,9 @@ you: a Caddy edge deployed and reachable on your tailnet, a domain whose DNS
 points at it, and a Tailscale auth key for the edge itself. See
 [`docs/caddy-edge.md`](docs/caddy-edge.md) for the full runbook (written for a
 Caddy/Fly first-timer) and the [`caddy.*` fields](#publish-caddy-edge)
-for what tailport needs once that edge exists.
+for what tailport needs once that edge exists. MagicDNS is recommended but not
+required: without it, tailport and the edge reach each other by tailnet IP
+(see [Tailnet addressing](#tailnet-addressing)).
 
 Once configured, publishing works the same shape as Funnel: select a port,
 confirm the public hostname and (optionally) a shared basic-auth credential, and

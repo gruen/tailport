@@ -156,6 +156,37 @@ func TestFreshSeedIncludesTailnetBlock(t *testing.T) {
 	}
 }
 
+// TestReadmeTailnetBlockMatchesSeed pins the README's "Tailnet addressing"
+// YAML block to what tailport actually writes ("Docs stay honest": a
+// structured doc surface checked against the code), so the knob's documented
+// values and description can't drift from the seeded comment.
+func TestReadmeTailnetBlockMatchesSeed(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := WriteDefault(""); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := Path("")
+	seed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The seeded tailnet: block, from its key line through the addressing value.
+	s := string(seed)
+	start := strings.Index(s, "\ntailnet:\n")
+	end := strings.Index(s, "addressing: auto\n")
+	if start < 0 || end < start {
+		t.Fatalf("seed has no tailnet block:\n%s", s)
+	}
+	block := s[start+1 : end+len("addressing: auto\n")]
+	readme, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), "```yaml\n"+block+"```") {
+		t.Errorf("README's tailnet block differs from the seeded config; want exactly:\n%s", block)
+	}
+}
+
 // TestTailnetAddressingRoundTrip: a hand-set value (in any case) survives a
 // Load/Save/Load cycle verbatim and parses to the right mode.
 func TestTailnetAddressingRoundTrip(t *testing.T) {

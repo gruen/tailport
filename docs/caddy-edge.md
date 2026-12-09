@@ -44,9 +44,20 @@ What you need in hand, beyond the host requirements below:
 
 - **A domain you control, and access to its DNS** (to add the records in
   step 3). The publish hostnames live under it.
-- **MagicDNS enabled on your tailnet** (admin console, DNS page). The edge
-  dials backends by short MagicDNS label, and tailport reaches the edge by its
-  short name.
+- **MagicDNS on your tailnet: recommended, not required** (admin console, DNS
+  page). With MagicDNS on, the edge dials each backend by its short machine
+  name and tailport reaches the edge's admin API by `caddy.hostname`, both
+  resolved by DNS. Names survive a tailnet rename. With MagicDNS off, tailport
+  uses tailnet IPs instead, taken from `tailscale status` on the tailport
+  machine. The edge dials the backend's tailnet IPv4, tailport dials the edge's
+  tailnet IPv4, and both requests still carry the machine name in their `Host`
+  header. The trade-off: a machine's tailnet IP changes if it is removed from
+  the tailnet and re-added, and a route that still dials the old IP fails until
+  it's republished (see [Troubleshooting](#6-troubleshooting)). The
+  `tailnet.addressing` setting picks between the two. Its default, `auto`, uses
+  names when MagicDNS is on and IPs when it is off. Set `magicdns` or `ip` to
+  force one (root README, [Tailnet
+  addressing](../README.md#tailnet-addressing)).
 - **Tailscale admin rights**: you will edit the policy file (ACL) and mint an
   auth key in step 1.
 - **Fly path only:** `flyctl` installed and `fly auth login` done. Skip this
@@ -116,9 +127,9 @@ when you deploy it.
      to.** On a tailnet whose policy already defaults to "everyone reaches
      everyone" this may already work, but don't assume it — a locked-down
      tailnet denies by default, and the reverse-proxy hop (`header_up Host
-     {label}:{port}`, dialing the backend's short MagicDNS label) will fail
-     with nothing more specific than a 502 if `tag:tailport-edge` has no
-     path to the backend's ports.
+     {label}:{port}`, dialing the backend's short machine name, or its tailnet
+     IP without MagicDNS) will fail with nothing more specific than a 502 if
+     `tag:tailport-edge` has no path to the backend's ports.
    - **Only trusted nodes should be able to reach the edge's admin API on
      `caddy.admin_port` (`:2019` by default).** This is the more important
      rule of the two. Caddy's admin API has **no authentication of its
@@ -367,8 +378,8 @@ session): the root README's [Configuration](../README.md#configuration)
 section and its [Publish is a toggle](../README.md#publish-is-a-toggle-d)
 section.
 
-`hostname` is the edge's own short MagicDNS name (default `caddy`), used only so
-tailport can find its admin API over the tailnet — it is unrelated to any
+`hostname` is the edge's own short tailnet machine name (default `caddy`), used
+only so tailport can find its admin API over the tailnet — it is unrelated to any
 published *public* hostname. Hand-editing it is no longer the only path: on a
 fresh setup (blank `domain`), pressing `d` also prompts for `hostname` first
 (prefilled with the current value, so accepting the default is a no-op),
@@ -376,6 +387,13 @@ fresh setup (blank `domain`), pressing `d` also prompts for `hostname` first
 Already-configured setups aren't re-prompted. `server_name` must be identical
 on every tailport computer sharing this edge (it selects the shared routes
 array); it does not identify the source machine.
+
+With MagicDNS, `hostname` is resolved by DNS. Without it (`tailnet.addressing`,
+see [Before you start](#before-you-start)), tailport looks the name up among
+the machines in `tailscale status`, dials that machine's tailnet IP, and still
+sends the name as the `Host` header, so the edge's `admin.origins` check
+passes either way. If no machine on your tailnet has that name, publishing is
+refused with a message naming `caddy.hostname`.
 
 **Known limitation:** the edge derives its admin API's identity — both the
 allow-list (`admin.origins`) and the listener/origin *port* — from
@@ -409,17 +427,21 @@ apk add --no-cache curl
 # hoc, for this one diagnostic. It is ephemeral: it vanishes on the next
 # deploy or restart, which is fine for a one-off check.
 
-tailscale ping <label>
-# Confirms the edge can resolve the backend's short MagicDNS label AND
-# reach it over the tailnet. If this fails, the problem is tailnet
-# connectivity/DNS -- nothing Caddy-specific yet.
+tailscale ping <label>      # or: tailscale ping <backend-tailnet-ip>
+# Confirms the edge can reach the backend over the tailnet. `tailscale
+# ping` accepts either the backend's machine name or its tailnet IP; use
+# the one your routes dial (the name with MagicDNS, the IP without). If
+# this fails, the problem is tailnet connectivity -- nothing
+# Caddy-specific yet.
 
-curl -H "Host: <label>:<port>" http://<label>:<port>/
+curl -H "Host: <label>:<port>" http://<label-or-ip>:<port>/
 # Confirms the Host rewrite Caddy's route performs (header_up Host
 # {label}:{port}) actually reaches Tailscale Serve on the backend and gets
-# a response. If `tailscale ping` succeeded but this doesn't, the problem
-# is specific to the backend's `tailscale serve` mapping or Host handling
-# -- not the edge's tailnet connectivity.
+# a response. Dial what the route dials (the name, or the tailnet IP
+# without MagicDNS), but keep the Host header as <label>:<port> either way:
+# Serve answers 404 to an IP in Host. If `tailscale ping` succeeded but
+# this doesn't, the problem is specific to the backend's `tailscale serve`
+# mapping or Host handling -- not the edge's tailnet connectivity.
 ```
 
 Then, from a machine that is **not** on your tailnet (confirming the public
@@ -487,6 +509,9 @@ tailport's config doesn't match what's actually registered on the tailnet
 `caddy.hostname`/`TS_HOSTNAME` *after* the edge's first boot, in which case the
 autosaved live config still has the old origin baked in (see the Known
 limitation in step 4 above; recovery is the reset procedure in step 7).
+This holds without MagicDNS too: tailport then dials the edge's tailnet IP
+but still sends `Host: <caddy.hostname>:<admin_port>`, so the same origin
+must match.
 
 **Edge unreachable** (tailport reports it can't reach the admin API at
 all, not a `403`). Check, in order: `fly status` / `fly logs` — is the
@@ -494,10 +519,14 @@ Machine actually running? `tailscale status` — is the edge listed and
 online on the tailnet? From the tailport machine, `tailscale ping
 <caddy.hostname>` — does the edge resolve and respond at all, independent
 of Caddy? Only once basic tailnet reachability is confirmed is a
-Caddy-specific admin-API problem worth chasing.
+Caddy-specific admin-API problem worth chasing. Without MagicDNS, tailport
+dials the edge's tailnet IP as `tailscale status` reported it when tailport
+started, so if the edge has since come back with a new IP (it was re-created
+as a new tailnet node), restart tailport.
 
-**A published route 502s → does the edge resolve the short label?** Caddy
-dials backends by short MagicDNS label (`<label>:<port>`), which depends on
+**A published route 502s (MagicDNS on) → does the edge resolve the short
+label?** With MagicDNS addressing, Caddy dials backends by short machine name
+(`<label>:<port>`), which depends on
 the edge's resolver carrying `search <tailnet>.ts.net` — stock `tailscaled`
 sets this up in `/etc/resolv.conf` when `--accept-dns=true` (the default;
 `entrypoint.sh` passes it explicitly). From `fly ssh console` on the edge:
@@ -511,6 +540,25 @@ If the search domain is missing or `tailscale ping <label>` fails here even
 though the backend is otherwise fine, the edge's own tailnet DNS setup is
 the problem — this is what step 5's smoke test exists to catch before it
 ever surfaces as a confusing 502 to an end user.
+
+**A published route 502s (MagicDNS off) → did the backend's tailnet IP
+change?** With IP addressing the route dials the backend machine's tailnet
+IP as it was when the route was published. A machine's tailnet IP normally
+stays the same, but one that was removed and re-added (a new node key, a
+re-install) usually comes back with a new IP, and an admin can also change it
+by hand. The old route keeps dialing the old IP. Republish from that machine: press `e` on the port and
+confirm the same hostname. tailport finds the route by machine name and port,
+not by IP, so it updates it in place to dial the current IP; `d` to unpublish
+and `d` again works too. The route's `Host` header always names the machine,
+never the IP, so if another machine has since picked up the old IP, Tailscale
+Serve there answers 404, not the other machine's service.
+
+**tailport says the edge is "not found on the tailnet".** IP addressing is in
+effect, and no machine in this machine's `tailscale status` has
+`caddy.hostname` as its name. Check the name against `tailscale status` (the
+first part of the edge's name, e.g. `caddy` from `caddy.tail1234.ts.net`).
+tailport reads the tailnet status once at startup, so if the edge joined the
+tailnet after tailport started, restart tailport.
 
 ## 7. Updating the edge
 
@@ -557,7 +605,7 @@ changes. Map the Fly steps to their generic equivalents:
 | §2 `fly volumes create` | Any persistent path: a bind mount, a named Docker volume, or just a directory on disk — it holds tailscaled state + Caddy's autosave/certs ([requirement 5](#requirements-any-host)). |
 | §2 `fly ips allocate-v4` | **Not needed** — you already have a public IP. This step is a Fly quirk: Fly's *shared* IPv4 routes through Fly's own TLS-terminating proxy, so Fly makes you buy a *dedicated* IPv4 to get raw passthrough. A normal host's IP is already direct. |
 | §3 DNS | **Unchanged** — point your domain at *this* host's public IP(s) instead of Fly's. |
-| §4 Point tailport at the edge | **Unchanged** — `caddy.hostname` is the edge's MagicDNS name whatever it runs on. |
+| §4 Point tailport at the edge | **Unchanged** — `caddy.hostname` is the edge's tailnet machine name whatever it runs on. |
 | §5 Smoke test | The definitive end-to-end check — `curl https://<hostname>/` from a machine **off** your tailnet — is provider-agnostic and unchanged; that's the real proof. §5's *in-edge* probes only localize a failure, and must run in the edge's own network context: `tailscale ping` via `docker exec` (the CLI is in the image); and, since the minimal image ships no `curl` (bash + CA certs only), the `curl -H "Host: …"` probe either after `docker exec <edge> apk add --no-cache curl` (the same ephemeral, gone-on-recreate install §5 uses on Fly) or from a curl-capable **sidecar joined to the edge's network namespace** (`docker run --network container:<edge> …`) — not the host, whose routing/resolver differ — or a plain host shell for a native systemd deploy, where the host *is* the edge. |
 
 A copy-pasteable starting point, built from the env names `entrypoint.sh` reads
