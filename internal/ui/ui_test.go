@@ -4589,7 +4589,7 @@ func TestKeyGroupsAndFullHelp(t *testing.T) {
 	// joins View, right after a (switch view) and before r (refresh).
 	wantKeys := [][]string{
 		{"t", "p", "d", "o", "O", "C", "x", "e"}, // Funnel=p, Publish=d, Tunnel=o/O (58ws order + p7c5); Edit=e (kata prp1)
-		{"f", "F", "n", "c", "i", "I", "l"},
+		{"f", "F", "n", "c", "Q", "i", "I", "l"},
 		{"/", "a", "s", "r"},
 		{"u", "ctrl+r", "h", "?", "q"},
 	}

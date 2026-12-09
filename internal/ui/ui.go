@@ -233,6 +233,8 @@ type keyMap struct {
 	CopyKill key.Binding
 	Clean    key.Binding
 	Refresh  key.Binding
+	// QR (kata gt9p) opens a QR-code overlay of the focused route's URL.
+	QR key.Binding
 	// Hints toggles the bottom-bar keybinding legend on/off (the `h` key). When
 	// hidden, a single right-aligned "h show/hide key bindings" footer persists
 	// so it stays discoverable; the reclaimed rows go back to the port list.
@@ -274,7 +276,7 @@ type keyGroup struct {
 func (k keyMap) groups() []keyGroup {
 	return []keyGroup{
 		{"Toggle Service Exposure", []key.Binding{k.Toggle, k.Funnel, k.Publish, k.Tunnel, k.TunnelNamed, k.Clean, k.Lock, k.Edit}},
-		{"Favorites", []key.Binding{k.Favorite, k.Forget, k.NewPort, k.Copy, k.CopyPid, k.CopyKill, k.Label}},
+		{"Favorites", []key.Binding{k.Favorite, k.Forget, k.NewPort, k.Copy, k.QR, k.CopyPid, k.CopyKill, k.Label}},
 		{"View", []key.Binding{k.Filter, k.ShowAll, k.Sort, k.Refresh}},
 		// Undo/Redo sit in App, not Favorites: they step through every registry
 		// edit, including the lock changes that live in the exposure column, so
@@ -372,6 +374,7 @@ func newKeyMap() keyMap {
 		// it to a shifted key is fine.
 		Clean:   key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clean stale")),
 		Refresh: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh")),
+		QR:      key.NewBinding(key.WithKeys("Q"), key.WithHelp("Q", "QR code")),
 		Hints:   key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "show/hide key bindings")),
 		Help:    key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
 		Quit:    key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
@@ -973,6 +976,8 @@ type model struct {
 	// it's open the overlay replaces the whole view and swallows every key
 	// except the ?/esc/q that dismiss it (and the scroll keys below).
 	showHelp bool
+	// qr is the open QR overlay (kata gt9p), nil when closed; see qr.go.
+	qr *qrOverlay
 	// helpScroll is the top-line offset of the "?" overlay's scrollable body
 	// (v10j). The overlay's content is taller than most terminals, and
 	// alt-screen mode clips rather than scrolls, so helpView slices the
@@ -4885,6 +4890,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		// The QR overlay (kata gt9p) is modal too: esc/Q/q close it, and q must
+		// NOT quit from inside it. Every other key is swallowed.
+		if m.qr != nil {
+			switch msg.String() {
+			case "esc", "Q", "q", "ctrl+c":
+				m.qr = nil
+			}
+			return m, nil
+		}
 		if m.mode != entryNone {
 			// The clean-confirm prompt is a y/n gate, not a text input, so
 			// it's handled before the esc/enter switch below (and before the
@@ -5270,17 +5284,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// The inline "✓ copied" confirmation lands on that route line
 			// (copyRoute); an empty-URL route (offline, or a still-starting quick
 			// tunnel) has nothing to copy, so it toasts instead.
-			sel, ok := m.list.SelectedItem().(portItem)
+			sel, r, ok := m.focusedRoute()
 			if !ok {
 				return m, nil
 			}
-			routes := sel.routes()
-			ri := clampInt(m.routeIdx, 0, len(routes)-1)
-			r := routes[ri]
 			if r.url == "" {
 				return m, m.setFlash(fmt.Sprintf(":%d %s — nothing to copy yet", sel.port.Number, r.label()), flashWarn)
 			}
 			return m, m.copyRoute(sel.port.Number, r.kind, r.url)
+		case "Q":
+			// QR overlay (kata gt9p) of the SAME URL c/y copy: both resolve via
+			// focusedRoute. Snapshotted at open. Empty URL toasts like copy.
+			sel, r, ok := m.focusedRoute()
+			if !ok {
+				return m, nil
+			}
+			if r.url == "" {
+				return m, m.setFlash(fmt.Sprintf(":%d %s — nothing to show yet", sel.port.Number, r.label()), flashWarn)
+			}
+			m.qr = &qrOverlay{port: sel.port.Number, label: r.label(), kind: r.kind, url: r.url}
+			return m, nil
 		case "i":
 			// Copy the selected port's bare PID (kata 4ref). sel.port is
 			// already the OWNING port regardless of which route sub-row
@@ -5958,6 +5981,10 @@ func (m model) barGroups(cleanEnabled bool) []keyGroup {
 	// groups(), so the "?" overlay and `tailport quickstart` still document it
 	// -- hidden from the bar is not the same as undiscoverable.
 	keys.Redo.SetEnabled(false)
+	// QR (kata gt9p) is help-only too: the bar's 4-row grid is pinned
+	// (TestBottomBarGridFolds) and Q would add a row at both widths. Still in
+	// groups(), so the "?" overlay, quickstart and README document it.
+	keys.QR.SetEnabled(false)
 	src := keys.groups()
 	out := make([]keyGroup, 0, len(src))
 	for _, g := range src {
@@ -7564,6 +7591,7 @@ func keyLegendDescs(emoji bool) map[string]string {
 		"s":      "Sort the list: toggle between port number (the default, ascending)\nand name (label, else process, else \"was <proc>\", else \"?\";\ncase-insensitive, port number breaks ties). Session-only -- it\nresets to port-number order on restart.",
 		"r":      "Refresh the port list and serve status.",
 		"h":      "Show or hide the keyboard-shortcuts legend at the bottom of the\nscreen. When hidden, a single \"h show/hide key bindings\" reminder\nstays bottom-right and the reclaimed rows go back to the port list.\n(This just collapses the bar; ? opens the full help overlay.)",
+		"Q":      "Show a QR code of the selected route's URL -- exactly the URL c\ncopies -- so a phone can open it. A localhost or tailnet-only route\nis flagged as unreachable from outside this machine / your tailnet.\nesc, Q or q closes it. If the terminal is too small the URL is shown\nwith the size to enlarge to; a clipped code is never drawn.",
 		"?":      "Toggle this help. esc or q also close it.",
 		"q":      "Quit.",
 	}
@@ -8755,6 +8783,9 @@ func (m model) View() string {
 	}
 	if m.showHelp {
 		return m.helpView()
+	}
+	if m.qr != nil {
+		return m.qr.view(m.width, m.height)
 	}
 
 	// Persistent top header (logo + view toggle), drawn above both the list
