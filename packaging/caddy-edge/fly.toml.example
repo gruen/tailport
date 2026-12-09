@@ -1,10 +1,10 @@
 # fly.toml.example -- template for the tailport Caddy edge (kata v1z5).
 #
-# Copy this to fly.toml (gitignored -- never commit the real one) and fill
-# in the placeholders, or run `fly launch` from this directory and reconcile
-# the generated fly.toml against this file instead. Full runbook:
-# ../../docs/caddy-edge.md. TS_AUTHKEY is NEVER set here -- see the note
-# above [[services]] below.
+# Copy this to fly.toml (gitignored -- never commit the real one), fill in
+# the placeholders, and create the app with `fly apps create` -- not
+# `fly launch`, which generates its own fly.toml that you would then have to
+# reconcile against this one. Full runbook: ../../docs/caddy-edge.md (§2).
+# TS_AUTHKEY is NEVER set here -- see the note above [[services]] below.
 
 app = "<your-fly-app-name>"
 primary_region = "<fly-region>"   # e.g. "iad" -- pick one near your DNS's expected users

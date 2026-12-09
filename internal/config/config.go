@@ -65,8 +65,8 @@ type CloudflareBinding struct {
 }
 
 // CaddyConfig holds the settings for publishing a tailnet-served port to a
-// custom public hostname through a user-controlled Caddy edge node (the `p`
-// key, kata v1z5; swapped from `P` under vzj4). Unlike PortMeta entries, this block is ALWAYS present in
+// custom public hostname through a user-controlled Caddy edge node (the `d`
+// key, kata v1z5; moved from `p` under 58ws). Unlike PortMeta entries, this block is ALWAYS present in
 // the saved config -- see applyDefaults and the comment on Save -- so a new
 // user sees the available knobs (and what they mean) without reading docs.
 type CaddyConfig struct {
@@ -94,10 +94,10 @@ type CaddyConfig struct {
 	// produced by `caddy hash-password`) -- NEVER a plaintext password.
 	// Empty by default.
 	AuthHash string `yaml:"auth_hash,omitempty"`
-	// SilentRepublish, when true, skips the `p` key's y/n confirm (kata prp1)
+	// SilentRepublish, when true, skips the `d` key's y/n confirm (kata prp1)
 	// when RE-publishing a port that was already published earlier in THIS
 	// session -- its hostname and auth are remembered in the TUI's in-memory
-	// lastPublish map, so a repeat `p` press republishes them directly with no
+	// lastPublish map, so a repeat `d` press republishes them directly with no
 	// prompt at all. This is a deliberate, owner-approved, documented
 	// exception to tailport's normal always-confirm-before-publishing rule
 	// (AGENTS.md): it is scoped strictly to RE-publishing an
@@ -549,7 +549,7 @@ func writeConfigAtomic(target string, data []byte) error {
 // leaving every other byte of the file -- its comments, its formatting, and any
 // top-level keys this build's Config struct does not model -- untouched. It is
 // the write-back primitive the TUI's mid-flow domain-capture prompt (kata w131)
-// calls after the user types a domain during a `p` publish.
+// calls after the user types a domain during a `d` publish.
 //
 // Unlike Save, it deliberately does NOT re-encode the in-memory Config. A
 // struct re-encode would DROP any unknown top-level key on disk (a field a

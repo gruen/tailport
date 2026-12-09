@@ -38,6 +38,24 @@ every step below collapsed into one parameterized sequence — fill a few shell
 variables and run it, each command explained inline. The numbered sections
 remain the reference for *why* each piece is there.
 
+## Before you start
+
+What you need in hand, beyond the host requirements below:
+
+- **A domain you control, and access to its DNS** (to add the records in
+  step 3). The publish hostnames live under it.
+- **MagicDNS enabled on your tailnet** (admin console, DNS page). The edge
+  dials backends by short MagicDNS label, and tailport reaches the edge by its
+  short name.
+- **Tailscale admin rights**: you will edit the policy file (ACL) and mint an
+  auth key in step 1.
+- **Fly path only:** `flyctl` installed and `fly auth login` done. Skip this
+  on a self-hosted box.
+- **DNS records must be DNS-only, not proxied.** If your DNS provider offers a
+  proxy (Cloudflare's orange cloud), turn it off for these records. Caddy
+  terminates TLS and runs ACME itself (requirement 1 below), so a proxy in
+  front breaks certificate issuance and passthrough.
+
 ## Requirements (any host)
 
 The edge is a contract, not a Fly thing. Whatever you run it on has to supply
@@ -209,14 +227,16 @@ Fly-specific and apply verbatim wherever the edge runs.
 From [`packaging/caddy-edge/`](../packaging/caddy-edge/):
 
 ```sh
-fly launch --no-deploy   # generates the real fly.toml; answer "no" to any
-                          # prompt that would deploy before the volume/secret
-                          # below exist. Reconcile the generated fly.toml
-                          # against fly.toml.example -- keep the raw-TCP
-                          # [[services]] blocks and the absence of a service
-                          # for the admin port.
+APP=<your-fly-app-name>; REGION=<fly-region>   # e.g. REGION=iad
 
-fly volumes create caddy_data --region <fly-region> --size 1
+# fly.toml is gitignored; never commit the real one. (Plain `sed` + redirect,
+# not `sed -i`, so it behaves the same on macOS and Linux.)
+sed -e "s|<your-fly-app-name>|$APP|" -e "s|<fly-region>|$REGION|g" \
+  fly.toml.example > fly.toml
+
+fly apps create "$APP"   # creates the app only; deploys nothing
+
+fly volumes create caddy_data --region "$REGION" --size 1
 # Holds tailscaled's node state and Caddy's autosaved live config (routes +
 # ACME certs) -- see entrypoint.sh. 1 GB is generous for this workload.
 
@@ -235,6 +255,17 @@ fly secrets set TS_AUTHKEY=tskey-auth-...
 
 fly deploy
 ```
+
+This fills in the template and runs `fly apps create` rather than `fly launch`
+on purpose. The template is already the right `fly.toml`: its raw-TCP
+`[[services]]` blocks (no handlers, and no service for the admin port) are what
+let Caddy terminate TLS itself. `fly launch` writes its own generated
+`fly.toml`, which you would then have to reconcile against the template by
+hand. The [scripted appendix](#appendix-the-whole-deploy-as-one-scripted-sequence)
+uses the same path.
+
+If you set `TS_HOSTNAME` to anything other than the default `caddy`, add it
+to `fly.toml`'s `[env]` before `fly deploy`; the appendix shows how.
 
 Watch `fly logs` during the first deploy: `entrypoint.sh` prints each stage
 (`starting tailscaled`, `tailscale up`, `tailscale serve`, `templating`, `exec
@@ -360,6 +391,11 @@ which half broke:
 fly ssh console
 # now on the edge itself:
 
+apk add --no-cache curl
+# The edge image ships no curl (only bash + CA certs). This installs it ad
+# hoc, for this one diagnostic. It is ephemeral: it vanishes on the next
+# deploy or restart, which is fine for a one-off check.
+
 tailscale ping <label>
 # Confirms the edge can resolve the backend's short MagicDNS label AND
 # reach it over the tailnet. If this fails, the problem is tailnet
@@ -437,7 +473,7 @@ tailport's config doesn't match what's actually registered on the tailnet
 (`tailscale status` on the edge, or the admin console) — **or** you changed
 `caddy.hostname`/`TS_HOSTNAME` *after* the edge's first boot, in which case the
 autosaved live config still has the old origin baked in (see the Known
-limitation in step 4 below; recovery is the reset procedure in step 7).
+limitation in step 4 above; recovery is the reset procedure in step 7).
 
 **Edge unreachable** (tailport reports it can't reach the admin API at
 all, not a `403`). Check, in order: `fly status` / `fly logs` — is the
@@ -484,7 +520,10 @@ To deliberately reset the edge (wipe every route and cert, and start clean
 from the templated boot config again — also the fix if `admin.origins` is
 stale after changing `caddy.hostname`/`TS_HOSTNAME`, per step 4's Known
 limitation) you have to either clear the autosave file on the volume
-(`fly ssh console`, remove `$XDG_CONFIG_HOME/caddy/autosave.json`) or destroy
+(`fly ssh console`, then `rm /data/caddy-config/caddy/autosave.json`; the
+path is literal because `XDG_CONFIG_HOME` is exported only inside the
+entrypoint process and is unset in an ssh shell; `/data` is the entrypoint's
+`DATA_DIR` default and `fly.toml.example`'s mount destination) or destroy
 and recreate the volume outright. Either way, every previously published
 route is gone and each backend has to republish (press `d` again) — tailport
 itself keeps no per-port publish state to restore from; Caddy's live config
@@ -501,12 +540,38 @@ changes. Map the Fly steps to their generic equivalents:
 | Fly step | On a host you manage |
 | -------- | -------------------- |
 | §1 Tailscale ACL + auth key | **Unchanged** — the tailnet is provider-independent. Same tag, same reusable, non-ephemeral key. |
-| §2 `fly launch` (the container) | Run the bundled [`Dockerfile`](../packaging/caddy-edge/Dockerfile) + [`entrypoint.sh`](../packaging/caddy-edge/entrypoint.sh) under `docker run`/`docker compose` — they're provider-neutral (reading `TS_AUTHKEY`/`TS_HOSTNAME`/`CADDY_ADMIN_PORT` from the env) — but a real run also needs what Fly supplied implicitly: the `/dev/net/tun` device + `NET_ADMIN` capability for `tailscaled`, published `:80`/`:443`, the persistent volume from the next row, and `TS_AUTHKEY` as a secret (never a committed file). Running the two daemons *directly* under systemd instead means reproducing everything `entrypoint.sh` does — admin-origins templating, `tailscale up` with the tag, `tailscale serve` to expose `:2019` tailnet-only, `caddy run --resume` — so read it first: simply starting both processes is **not** a functional edge. |
+| §2 `fly deploy` (the container) | Run the bundled [`Dockerfile`](../packaging/caddy-edge/Dockerfile) + [`entrypoint.sh`](../packaging/caddy-edge/entrypoint.sh) under `docker run`/`docker compose` — they're provider-neutral (reading `TS_AUTHKEY`/`TS_HOSTNAME`/`CADDY_ADMIN_PORT` from the env) — but a real run also needs what Fly supplied implicitly: the `/dev/net/tun` device + `NET_ADMIN` capability for `tailscaled`, published `:80`/`:443`, the persistent volume from the next row, and `TS_AUTHKEY` as a secret (never a committed file). Running the two daemons *directly* under systemd instead means reproducing everything `entrypoint.sh` does — admin-origins templating, `tailscale up` with the tag, `tailscale serve` to expose `:2019` tailnet-only, `caddy run --resume` — so read it first: simply starting both processes is **not** a functional edge. |
 | §2 `fly volumes create` | Any persistent path: a bind mount, a named Docker volume, or just a directory on disk — it holds tailscaled state + Caddy's autosave/certs ([requirement 5](#requirements-any-host)). |
 | §2 `fly ips allocate-v4` | **Not needed** — you already have a public IP. This step is a Fly quirk: Fly's *shared* IPv4 routes through Fly's own TLS-terminating proxy, so Fly makes you buy a *dedicated* IPv4 to get raw passthrough. A normal host's IP is already direct. |
 | §3 DNS | **Unchanged** — point your domain at *this* host's public IP(s) instead of Fly's. |
 | §4 Point tailport at the edge | **Unchanged** — `caddy.hostname` is the edge's MagicDNS name whatever it runs on. |
-| §5 Smoke test | The definitive end-to-end check — `curl https://<hostname>/` from a machine **off** your tailnet — is provider-agnostic and unchanged; that's the real proof. §5's *in-edge* probes only localize a failure, and must run in the edge's own network context: `tailscale ping` via `docker exec` (the CLI is in the image); and, since the minimal image ships no `curl` (bash + CA certs only), the `curl -H "Host: …"` probe from a curl-capable **sidecar joined to the edge's network namespace** (`docker run --network container:<edge> …`) — not the host, whose routing/resolver differ — or a plain host shell for a native systemd deploy, where the host *is* the edge. |
+| §5 Smoke test | The definitive end-to-end check — `curl https://<hostname>/` from a machine **off** your tailnet — is provider-agnostic and unchanged; that's the real proof. §5's *in-edge* probes only localize a failure, and must run in the edge's own network context: `tailscale ping` via `docker exec` (the CLI is in the image); and, since the minimal image ships no `curl` (bash + CA certs only), the `curl -H "Host: …"` probe either after `docker exec <edge> apk add --no-cache curl` (the same ephemeral, gone-on-recreate install §5 uses on Fly) or from a curl-capable **sidecar joined to the edge's network namespace** (`docker run --network container:<edge> …`) — not the host, whose routing/resolver differ — or a plain host shell for a native systemd deploy, where the host *is* the edge. |
+
+A copy-pasteable starting point, built from the env names `entrypoint.sh` reads
+(`TS_AUTHKEY` is required; `TS_HOSTNAME` defaults to `caddy` and
+`CADDY_ADMIN_PORT` to `2019`, so set them only to change tailport's
+`caddy.hostname` / `caddy.admin_port` away from the defaults; the data
+directory is `DATA_DIR`, default `/data`):
+
+```sh
+docker build -t tailport-edge packaging/caddy-edge
+
+docker run -d --name tailport-edge \
+  --restart unless-stopped \
+  --device /dev/net/tun --cap-add NET_ADMIN \
+  -p 80:80 -p 443:443 \
+  -v tailport-edge-data:/data \
+  -e TS_AUTHKEY=tskey-auth-... \
+  -e TS_HOSTNAME=caddy \
+  -e CADDY_ADMIN_PORT=2019 \
+  tailport-edge
+```
+
+The admin port is deliberately **not** published: it is exposed tailnet-only by
+`tailscale serve` inside the container. `-e TS_AUTHKEY=...` on the command line
+lands in your shell history and `docker inspect`; for anything beyond a trial
+use `--env-file` (mode 0600, never committed) or your orchestrator's secrets.
+Follow progress with `docker logs -f tailport-edge`.
 
 Two Fly-specific warnings in this runbook simply don't apply off Fly:
 
@@ -623,9 +688,10 @@ becomes a Fly secret below, never a file in the repo.
 ```sh
 cd "$(git rev-parse --show-toplevel)/packaging/caddy-edge"
 
-# fly.toml is gitignored — generate it from the template with your app + region:
-cp fly.toml.example fly.toml
-sed -i -e "s|<your-fly-app-name>|$APP|" -e "s|<fly-region>|$REGION|g" fly.toml
+# fly.toml is gitignored — generate it from the template with your app + region
+# (sed + redirect rather than sed -i, so this runs unchanged on macOS and Linux):
+sed -e "s|<your-fly-app-name>|$APP|" -e "s|<fly-region>|$REGION|g" \
+  fly.toml.example > fly.toml
 
 # Only if HOSTNAME isn't the default `caddy`: register the node under it, or
 # tailport can't find the admin API at http://$HOSTNAME:2019 :
@@ -683,7 +749,7 @@ changed it off `caddy`). Restart tailport, publish a port with `d` — note the
 not an assumed `<label>.$DOMAIN`) — then from a host **not** on your tailnet:
 
 ```sh
-curl -sS -o /dev/null -w '%{http_code}\n' https://<the-hostname-p-confirmed>/
+curl -sS -o /dev/null -w '%{http_code}\n' https://<the-hostname-d-confirmed>/
 ```
 
 `2xx`/`3xx` with a valid certificate means the whole chain — DNS, the dedicated

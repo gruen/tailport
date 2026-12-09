@@ -74,6 +74,8 @@ contract. The short version:
   session-only `lastPublish` memory, and `caddy.silent_republish` were added
   under kata prp1. Re-lettered `p` -> `d` under kata 58ws, which also swapped
   Funnel back to the bare `p` — see that bullet above for the reversal.)
+  Deploying or debugging the edge itself: the runbook is `docs/caddy-edge.md`;
+  the image, entrypoint and templates are in `packaging/caddy-edge/`.
 - Cloudflare Tunnel is a THIRD public path (kata nc1j; re-lettered from `t`
   under kata 7nss, which moved serve onto `t`; SPLIT into two keys under kata
   p7c5 -- `o` (quick only) and `O` (named only), replacing the old single `o`
