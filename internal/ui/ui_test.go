@@ -4588,8 +4588,8 @@ func TestKeyGroupsAndFullHelp(t *testing.T) {
 	// family, port-scoped rather than route-scoped. kata s93r: s (sort)
 	// joins View, right after a (switch view) and before r (refresh).
 	wantKeys := [][]string{
-		{"t", "p", "d", "o", "O", "C", "x", "e"}, // Funnel=p, Publish=d, Tunnel=o/O (58ws order + p7c5); Edit=e (kata prp1)
-		{"f", "F", "n", "c", "Q", "i", "I", "l"},
+		{"t", "p", "d", "o", "O", "C", "x", "e"},           // Funnel=p, Publish=d, Tunnel=o/O (58ws order + p7c5); Edit=e (kata prp1)
+		{"f", "F", "n", "c", "Q", "i", "I", "ctrl+k", "l"}, // ctrl+k = config-gated kill (kata q1cy)
 		{"/", "a", "s", "r"},
 		{"u", "ctrl+r", "h", "?", "q"},
 	}

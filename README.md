@@ -184,6 +184,7 @@ session-only toggle that resets to port order on restart.
 | `c` / `y` | Copy the selected **route's** URL to the clipboard (via OSC 52, so it works over SSH) |
 | `i` | Copy the selected **port's** bare PID (e.g. `12345`) — refuses if it can't be resolved |
 | `I` | Copy a ready-to-run `kill <pid>` command (SIGTERM) — same refusal as `i`, plus refuses on a locked port |
+| `ctrl+k` | Kill the process behind the selected port, behind a confirm: `y` = SIGTERM, `!` = SIGKILL, `n`/`esc` cancels (when enabled in config: `kill.enabled`, default off — see [Killing a port's process](#killing-a-ports-process)) |
 | `C` | Tear down stale forwards (served with nothing listening) permanently |
 | `x` | Lock / unlock the selected port (`:22` ships locked; unlocking it needs a typed `ssh`) |
 | `n` | Add a port to Favorites by number (even one nothing's listening on yet) |
@@ -219,6 +220,35 @@ with its own toast, on a **locked** port (`x`) — it hands over a
 ready-to-run kill command, so it carries the same lock guard as
 serve/funnel/publish; `i` (the bare PID) is informational and stays
 ungated even when the port is locked.
+
+### Killing a port's process
+
+`ctrl+k` ends the process listening on the selected port without leaving the
+TUI. It is **off by default**: until you opt in it does nothing (a toast points
+at the setting) and is hidden from the bottom bar.
+
+```yaml
+kill:
+    # When true, ctrl+k on a port asks for a confirm, then sends SIGTERM (y)
+    # or SIGKILL (!) to the process that owns it, re-checked against a fresh
+    # scan first. :22, locked ports and tailport itself are always refused.
+    # Default false (ctrl+k does nothing).
+    enabled: false
+```
+
+The confirm names the process, PID and port —
+`kill python3 (pid 1234) on :8080?  y = SIGTERM · ! = SIGKILL · n/esc = cancel`.
+Guards, all enforced even when enabled:
+
+- `:22` (SSH) is always refused, and so is a **locked** port (`x`), tailport's
+  own PID, and a port whose PID can't be resolved (e.g. owned by another user).
+- The PID is never trusted from the list: when you press `y`/`!` tailport
+  re-scans listeners and aborts (nothing signalled) unless the same PID and
+  process name still own that port.
+- Signals are sent in-process (no `kill` binary). A process owned by another
+  user reports "permission denied". After the signal the list refreshes.
+
+`I` (copy a `kill <pid>` command) still works with kill disabled.
 
 ## Exposing a port
 

@@ -318,6 +318,18 @@ func (a Addressing) TailnetURLHost(served bool, selfIPv4, name string) (host str
 	return selfIPv4, false
 }
 
+// KillConfig holds the in-app process-kill opt-in (kata q1cy). Like the other
+// blocks it is ALWAYS present in the saved config (see Save and
+// applyKillComments) so the knob is discoverable without reading docs.
+type KillConfig struct {
+	// Enabled, when true, turns on the ctrl+k key: it opens a confirm and then
+	// sends SIGTERM (y) or SIGKILL (!) to the process that owns the focused
+	// port. Default false (the bool zero value): ctrl+k is inert and hidden
+	// from the help legend unless the owner explicitly opts in. :22, locked
+	// ports and tailport's own PID are refused regardless of this setting.
+	Enabled bool `yaml:"enabled"`
+}
+
 // TailnetConfig holds tailport-wide tailnet settings (kata e055). It is
 // top-level rather than under caddy: because more than the Caddy edge reads
 // it (the tailnet-URL sibling, kata 690y). Like the other blocks it is ALWAYS
@@ -367,6 +379,10 @@ type Config struct {
 	// its default + an explanatory comment -- see TailnetConfig and
 	// applyTailnetComments.
 	Tailnet TailnetConfig `yaml:"tailnet"`
+	// Kill holds the in-app process-kill opt-in (kata q1cy), default OFF.
+	// Always present in the saved file with an explanatory comment -- see
+	// KillConfig and applyKillComments.
+	Kill KillConfig `yaml:"kill"`
 	// Caddy holds the publish-via-Caddy-edge settings (kata v1z5). Always
 	// present in the saved file with defaults + explanatory comments --
 	// see CaddyConfig and applyCaddyComments.
@@ -629,6 +645,7 @@ func (c Config) Save() error {
 	applyCloudflaredComments(&root)
 	applyServeComments(&root)
 	applyTailnetComments(&root)
+	applyKillComments(&root)
 	applyStickyHeaderComment(&root)
 	data, err := yaml.Marshal(&root)
 	if err != nil {
@@ -1132,6 +1149,23 @@ func applyTailnetComments(root *yaml.Node) {
 			"IPs when it is off; magicdns always uses names; ip always uses IPs.\n"+
 			"Names survive a tailnet rename; an IP changes if a machine is removed\n"+
 			"and re-added. Default auto.")
+}
+
+// applyKillComments sets the explanatory head comments on the kill: key and
+// its enabled knob (kata q1cy), re-applied on every Save like the other
+// blocks' comments.
+func applyKillComments(root *yaml.Node) {
+	setKeyHeadComment(root, "kill",
+		"\nIn-app process kill (the ctrl+k key). Off unless you opt in.")
+	k := mappingValueNode(root, "kill")
+	if k == nil {
+		return
+	}
+	setKeyHeadComment(k, "enabled",
+		"When true, ctrl+k on a port asks for a confirm, then sends SIGTERM (y)\n"+
+			"or SIGKILL (!) to the process that owns it, re-checked against a fresh\n"+
+			"scan first. :22, locked ports and tailport itself are always refused.\n"+
+			"Default false (ctrl+k does nothing).")
 }
 
 // applyStickyHeaderComment sets the explanatory head comment on the

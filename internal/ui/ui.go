@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/help"
@@ -231,8 +232,11 @@ type keyMap struct {
 	// route-scoped -- see the Update handlers for the Pid==0 refusal.
 	CopyPid  key.Binding
 	CopyKill key.Binding
-	Clean    key.Binding
-	Refresh  key.Binding
+	// Kill (kata q1cy) kills the focused port's process behind a confirm. It
+	// only works when config kill.enabled is set; barGroups hides it otherwise.
+	Kill    key.Binding
+	Clean   key.Binding
+	Refresh key.Binding
 	// QR (kata gt9p) opens a QR-code overlay of the focused route's URL.
 	QR key.Binding
 	// Hints toggles the bottom-bar keybinding legend on/off (the `h` key). When
@@ -276,7 +280,7 @@ type keyGroup struct {
 func (k keyMap) groups() []keyGroup {
 	return []keyGroup{
 		{"Toggle Service Exposure", []key.Binding{k.Toggle, k.Funnel, k.Publish, k.Tunnel, k.TunnelNamed, k.Clean, k.Lock, k.Edit}},
-		{"Favorites", []key.Binding{k.Favorite, k.Forget, k.NewPort, k.Copy, k.QR, k.CopyPid, k.CopyKill, k.Label}},
+		{"Favorites", []key.Binding{k.Favorite, k.Forget, k.NewPort, k.Copy, k.QR, k.CopyPid, k.CopyKill, k.Kill, k.Label}},
 		{"View", []key.Binding{k.Filter, k.ShowAll, k.Sort, k.Refresh}},
 		// Undo/Redo sit in App, not Favorites: they step through every registry
 		// edit, including the lock changes that live in the exposure column, so
@@ -369,6 +373,7 @@ func newKeyMap() keyMap {
 		// see the "i"/"I" Update handlers.
 		CopyPid:  key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "copy PID")),
 		CopyKill: key.NewBinding(key.WithKeys("I"), key.WithHelp("I", "copy kill cmd")),
+		Kill:     key.NewBinding(key.WithKeys("ctrl+k"), key.WithHelp("ctrl+k", "kill process")),
 		// Clean moved to shift-C when "c" was reassigned to copy (vnq7); it's
 		// contextual (only enabled when dangling forwards exist), so demoting
 		// it to a shifted key is fine.
@@ -916,6 +921,9 @@ const (
 	// the port's config.yaml binding.
 	entryConfirmTunnelQuick // generic y/n: expose to a random *.trycloudflare.com (URL unknown until it starts)
 	entryConfirmTunnelNamed // y/n naming the exact https://<hostname> (named, from config.yaml)
+	// entryConfirmKill (kata q1cy) gates ctrl+k: y = SIGTERM, ! = SIGKILL, any
+	// other key cancels. See kill.go.
+	entryConfirmKill
 )
 
 type model struct {
@@ -1217,6 +1225,7 @@ type model struct {
 	// entryConfirmFunnel state: the local port being funnelled, the public
 	// ingress port it will use, and the toggle direction.
 	funnelPort   int
+	kill         killTarget // entryConfirmKill: the process the prompt is asking about (q1cy)
 	funnelPublic int
 	funnelTurnOn bool
 	// Publish (`d`) flow state (kata v1z5; moved from `p` under 58ws, which
@@ -4554,6 +4563,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(m.pollPublishedCmd(), publishTick())
 
+	case killDoneMsg:
+		text, level := killResultFlash(msg)
+		return m, tea.Batch(m.setFlash(text, level), m.refreshCmd())
+
 	case tunnelDoneMsg:
 		// A supervise op (start/tear-down) finished (kata nc1j). Mirror
 		// publishDoneMsg: clear pending, then re-poll rather than trusting an
@@ -4939,6 +4952,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.cleanTargets = nil
 					return m, nil
 				}
+			}
+			// The kill confirm (kata q1cy): y = SIGTERM, ! = SIGKILL, anything
+			// else cancels. The PID is re-validated against a fresh scan in
+			// killCmd before any signal is sent.
+			if m.mode == entryConfirmKill {
+				t := m.kill
+				m.mode = entryNone
+				m.kill = killTarget{}
+				switch msg.String() {
+				case "y", "Y":
+					return m, killCmd(t, syscall.SIGTERM)
+				case "!":
+					return m, killCmd(t, syscall.SIGKILL)
+				}
+				return m, nil
 			}
 			// The :22 SSH confirm is the same y/n gate: "y"/"Y" proceeds with
 			// the deferred toggle, every other key cancels with no serve call.
@@ -5444,6 +5472,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.stepHistory(undoDirection)
 		case "ctrl+r":
 			return m.stepHistory(redoDirection)
+		case "ctrl+k":
+			return m, m.requestKill()
 		case "x":
 			sel, ok := m.list.SelectedItem().(portItem)
 			if !ok {
@@ -6007,6 +6037,10 @@ func (m model) barGroups(cleanEnabled bool) []keyGroup {
 	// (TestBottomBarGridFolds) and Q would add a row at both widths. Still in
 	// groups(), so the "?" overlay, quickstart and README document it.
 	keys.QR.SetEnabled(false)
+	// Kill (kata q1cy) is config-gated: hidden from the bar unless
+	// kill.enabled. Hidden from the bar only -- the "?" overlay and quickstart
+	// (which render groups() directly) still document it.
+	keys.Kill.SetEnabled(m.cfg.Kill.Enabled)
 	src := keys.groups()
 	out := make([]keyGroup, 0, len(src))
 	for _, g := range src {
@@ -7599,7 +7633,8 @@ func keyLegendDescs(emoji bool) map[string]string {
 		"e":      "Edit the selected port's publish config through the Caddy edge\n(kata prp1): runs the full setup flow (prefilled with its\ncurrent/remembered hostname when known) ending in the same y/n\nconfirm d uses. On a port that's already published it changes the\nAUTH in place; changing it to a NEW hostname while still published is\nrefused (unpublish first with d, then publish at the new name) so the\nold public route is never left dangling. Same refuse-guards as d\n(busy, :22, locked); e never de-escalates.",
 		"c":      "Copy the selected port's URL to the clipboard, via OSC 52 so it\nworks even over SSH (needs a terminal that supports it; tmux: set -g\nset-clipboard on). It copies the URL for the port's current exposure: a\nPUBLISHED port's public https://<hostname>, a LAN bind's\nhttp://<lan-ip>:<port>, a localhost-only or offline port's\nhttp://localhost:<port>, otherwise the tailnet http://<host>:<port>\n(served, tailnet, funnel). With tailnet.addressing ip (or MagicDNS off) an\napp bound straight to the tailnet IP shows and copies http://<tailnet-ip>:<port>;\na served row keeps the name (serve rejects an IP) and shows a \"needs DNS\" hint. The copy is confirmed inline with a ✓, or by\na toast that names the exact URL copied. Turning an exposure on (t, p,\nd, o or O) lands the cursor on the route it just created, so c (or its\nalias y) copies that new URL right away.",
 		"i":      "Copy the selected port's bare PID (e.g. 12345) to the clipboard,\nvia the same OSC 52 path as c. PID is a property of the PORT, not the\nroute you're navigated to, so this always resolves to the port even\nwhen a route sub-row is selected. Refuses with a toast and copies\nnothing when the PID can't be resolved (0) -- a foreign-owned port, or\na favorite that's currently down.",
-		"I":      "Copy a ready-to-run kill command for the selected port's PID\n(e.g. \"kill 12345\", SIGTERM -- no signal flag), via the same path as\ni. A safe manual stand-in until an in-app kill exists. Refuses on a\nlocked port (press x to unlock first); that lock check runs before\nthe Pid==0 refusal below. Same Pid==0 refusal as i: no command is\ncopied for an unresolved PID.",
+		"I":      "Copy a ready-to-run kill command for the selected port's PID\n(e.g. \"kill 12345\", SIGTERM -- no signal flag), via the same path as\ni. The manual stand-in alongside the in-app ctrl+k kill. Refuses on a\nlocked port (press x to unlock first); that lock check runs before\nthe Pid==0 refusal below. Same Pid==0 refusal as i: no command is\ncopied for an unresolved PID.",
+		"ctrl+k": "Kill the process behind the selected port, behind a confirm that names\nthe process, PID and port: y sends SIGTERM (graceful), ! sends SIGKILL\n(force), n/esc cancels. OFF by default -- set kill.enabled: true in the\nconfig to turn it on; until then ctrl+k only toasts a hint. Before\nsignalling, tailport re-scans and aborts unless the same PID still owns\nthe port, so a recycled PID is never hit. Refused for :22 (always), a\nlocked port, tailport's own PID, and a port with no resolvable PID.\nSignals are sent in-process (no kill binary); a process owned by\nanother user reports permission denied. See I for the manual stand-in.",
 		"f":      "Favorite the selected port (marks it ★). Favorites are a durable\nshortlist — one of the two `a` views — that survives restarts and\nstays visible even when the process isn't running.",
 		"F":      "Forget the selected port: clears ★ and drops it out of the\nFavorites view. Shift-F, so a stray f-key press can't undo your\nshortlist. (This was \"u\" before; u is undo now.)",
 		"u":      "Undo the last registry edit — favorite, forget, label, lock or\nadd. Stepping back through them one at a time; " + strconv.Itoa(undoStackLimit) + " deep, this session\nonly. It does NOT touch what's exposed: serve and funnel have\ntheir own keys and confirms, and undo never flips them. (To restore a\nforce-purged route is a SEPARATE affordance on its own key — R,\nshown in the status line right after the purge — not this.)",
@@ -8606,6 +8641,9 @@ func (m model) renderBottom() string {
 			targets[i] = strconv.Itoa(p)
 		}
 		return helpStyle.Render(fmt.Sprintf("tear down forwards on :%s? ", strings.Join(targets, ", :"))) + helpStyle.Render("(y: confirm, any other key: cancel)")
+	case entryConfirmKill:
+		return warnStyle.Render(fmt.Sprintf("kill %s (pid %d) on :%d? ", m.kill.name(), m.kill.pid, m.kill.port)) +
+			helpStyle.Render("y = SIGTERM · ! = SIGKILL · n/esc = cancel")
 	case entryConfirm22:
 		action := "expose :22 (SSH) via tailscale serve"
 		if !m.confirmTurnOn {
