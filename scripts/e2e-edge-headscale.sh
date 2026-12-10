@@ -4,6 +4,10 @@
 # no Fly app and no public DNS.
 #
 #   scripts/e2e-edge-headscale.sh [off|on|both]   (default: both)
+#   scripts/e2e-edge-headscale.sh clean [--images]
+#
+# The protocol (when to run it, inspecting a kept stack, gotchas) is in
+# scripts/e2e-edge-headscale/README.md.
 #
 # What runs, all in containers (podman or docker):
 #   tpe2e-headscale  a throwaway headscale control server, dns.magic_dns set
@@ -28,7 +32,8 @@
 # Isolation: only containers named tpe2e-* are created and removed (with
 # their anonymous volumes); headscale's state lives in a mktemp dir. Ports
 # 18080 (headscale) and 18443 (edge HTTPS) are bound on 127.0.0.1 only.
-# TPE2E_KEEP=1 leaves the last mode's stack running for poking at.
+# TPE2E_KEEP=1 leaves the last mode's stack running for poking at; `clean`
+# removes it (and `clean --images` the two images this script builds).
 #
 # Networking: rootless podman (pasta) cannot build a shared bridge without the
 # host's bridge module, so in that case every node reaches headscale through
@@ -43,8 +48,8 @@ DIR="$ROOT/scripts/e2e-edge-headscale"
 MODES=${1:-both}
 case "$MODES" in
   both) MODES="off on" ;;
-  off | on) ;;
-  *) echo "usage: $0 [off|on|both]" >&2; exit 2 ;;
+  off | on | clean) ;;
+  *) echo "usage: $0 [off|on|both] | clean [--images]" >&2; exit 2 ;;
 esac
 
 if [ -n "${TPE2E_RUNTIME:-}" ]; then RT=$TPE2E_RUNTIME
@@ -78,18 +83,42 @@ else
 fi
 TUN=(--device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW)
 
+# teardown removes exactly what this script creates, by name: the three
+# tpe2e-* containers with their anonymous volumes, and the tpe2e network.
+# Never a `volume prune` / `system prune`: on a shared machine those delete
+# other projects' data (one wiped 13 unrelated volumes on 2026-12-09, z1kt).
+teardown() {
+  "$RT" rm -f -v tpe2e-backend tpe2e-edge tpe2e-headscale >/dev/null 2>&1 || true
+  "$RT" network rm tpe2e >/dev/null 2>&1 || true
+}
+
+if [ "$MODES" = clean ]; then
+  teardown
+  if [ "${2:-}" = --images ]; then
+    # Only the two images this script builds; the upstream base images
+    # (headscale, tailscale, caddy) are left for the runtime's own cache.
+    "$RT" rmi tpe2e-edge tpe2e-backend >/dev/null 2>&1 || true
+  fi
+  rm -rf "${TMPDIR:-/tmp}"/tpe2e.*
+  echo "e2e-edge-headscale: removed tpe2e-* containers, network and work dirs${2:+ and images}"
+  exit 0
+fi
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tpe2e.XXXXXX")
 FAILS=0
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 say() { printf '\n== %s\n' "$*"; }
 
-teardown() {
-  "$RT" rm -f -v tpe2e-backend tpe2e-edge tpe2e-headscale >/dev/null 2>&1 || true
-  if [ "$NET_MODE" = bridge ]; then "$RT" network rm tpe2e >/dev/null 2>&1 || true; fi
-}
 on_exit() {
-  if [ "${TPE2E_KEEP:-}" != 1 ]; then teardown; fi
+  if [ "${TPE2E_KEEP:-}" = 1 ]; then
+    # The kept containers bind-mount headscale's state and the tailport
+    # binary from $WORK, so it has to outlive the script. `clean` removes it.
+    echo "TPE2E_KEEP=1: stack left running (work dir $WORK)."
+    echo "Inspect it per scripts/e2e-edge-headscale/README.md; remove it with: $0 clean"
+    return
+  fi
+  teardown
   rm -rf "$WORK"
 }
 trap on_exit EXIT

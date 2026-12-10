@@ -455,6 +455,18 @@ unless one is generated from the other).
   driving the compiled binary with `send-keys`/`capture-pane`, or a
   throwaway `go run` harness against live `tailscaled` — and cite what
   you actually observed in the close message, not just that it built.
+- Changes to the publish round trip need the containerized edge harness:
+  `internal/caddyedge`, the `d`/`e` flow, tailnet reading in
+  `internal/tsserve`, `tailnet.addressing`, or `packaging/caddy-edge`. Run
+  `scripts/e2e-edge-headscale.sh` locally (podman or docker), or push with
+  `[ci edge]` / dispatch `edge-e2e.yml`, and cite its PASS lines or the run URL
+  (kata 4xca). It needs no tailnet, Fly app or domain, so "no live edge to
+  test against" is not a reason to skip the round trip. Protocol, inspection
+  commands and gotchas: `scripts/e2e-edge-headscale/README.md`.
+- Clean up containers on a dev box by name, only what you created (the
+  harness's own `clean` mode does this). Never run `volume prune`,
+  `system prune` or `image prune`: they delete other projects' data, and one
+  did on 2026-12-09 (kata z1kt).
 - If something can't be verified in the current environment (e.g. a
   GitHub Actions run with no pushed remote, or an `aarch64` build with no
   ARM host), say so explicitly. The macOS `lsof` path

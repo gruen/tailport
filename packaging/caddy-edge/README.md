@@ -145,7 +145,9 @@ fly deploy
     the route again.
 
   The only change from a real deploy is the bootstrap: it issues
-  certificates from Caddy's internal CA instead of ACME.
+  certificates from Caddy's internal CA instead of ACME. How to run it, inspect
+  a kept stack and clean up:
+  [scripts/e2e-edge-headscale/README.md](../../scripts/e2e-edge-headscale/README.md).
 - **Static checks:** `entrypoint.sh` passes `bash -n`; its `sed` templating
   was checked against the template for the default and a non-default
   hostname/port.
