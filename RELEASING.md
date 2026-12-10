@@ -172,8 +172,15 @@ already documents this).
   gh workflow run caddy-integration.yml --ref main
   ```
   The job never binds `:80`/`:443` (it runs only the test's own ephemeral-port
-  caddy). Two things it does **not** cover, by construction: the entrypoint's
-  env-substitution and whether the derived `admin.origins` actually accepts
-  tailport's Host header (`caddy validate` never parses `admin.origins`), and
-  the live Fly edge end to end. Both are proven only by the operator deploy,
-  kata `9kgt`.
+  caddy). It does **not** cover the entrypoint's env-substitution or whether
+  the derived `admin.origins` accepts tailport's Host header (`caddy validate`
+  never parses `admin.origins`). The next job does.
+- **Containerized edge end to end (opt-in `[ci edge]`).** `edge-e2e.yml` runs
+  `scripts/e2e-edge-headscale.sh`: the real edge image and the real tailport
+  binary on a throwaway headscale tailnet, publishing through the TUI with
+  MagicDNS off and on (kata `4xca`/`e055`). Dispatch it once around a release
+  that touches the edge, publish, or tailnet addressing:
+  ```sh
+  gh workflow run edge-e2e.yml --ref main
+  ```
+  ACME and Fly itself stay proven only by the operator deploy, kata `9kgt`.

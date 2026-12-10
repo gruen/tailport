@@ -53,9 +53,15 @@ echo "entrypoint: tailscale up (hostname=$TS_HOSTNAME) ..."
 # label backend-resolution story this edge depends on rests on that line.
 # Stated explicitly here rather than left implicit, since docs/caddy-edge.md's
 # "route 502s" troubleshooting entry points straight back to it.
+#
+# TS_LOGIN_SERVER (optional) points the node at a self-hosted control server
+# such as headscale instead of Tailscale's. Unset means Tailscale's default.
+# scripts/e2e-edge-headscale/ boots this image against a throwaway headscale
+# that way (kata 4xca).
 tailscale --socket="$TS_SOCKET" up \
   --authkey="$TS_AUTHKEY" \
   --hostname="$TS_HOSTNAME" \
+  ${TS_LOGIN_SERVER:+--login-server="$TS_LOGIN_SERVER"} \
   --accept-dns=true
 
 # Expose Caddy's admin API tailnet-only. This does NOT touch Fly's public

@@ -57,7 +57,8 @@ What you need in hand, beyond the host requirements below:
   `tailnet.addressing` setting picks between the two. Its default, `auto`, uses
   names when MagicDNS is on and IPs when it is off. Set `magicdns` or `ip` to
   force one (root README, [Tailnet
-  addressing](../README.md#tailnet-addressing)).
+  addressing](../README.md#tailnet-addressing)). Both modes are exercised end
+  to end by `scripts/e2e-edge-headscale.sh` against a headscale tailnet.
 - **Tailscale admin rights**: you will edit the policy file (ACL) and mint an
   auth key in step 1.
 - **Fly path only:** `flyctl` installed and `fly auth login` done. Skip this

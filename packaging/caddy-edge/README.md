@@ -117,8 +117,7 @@ fly deploy
   (operator setup: Fly account, domain, auth key, DNS, config) was closed as
   completed on 2026-09-03. That live deploy is the only evidence for the
   parts CI can't reach (Fly raw-TCP passthrough, tailscaled in the container,
-  ACME issuance, reachability from outside), and kata 4xca records the two
-  hinges below as proven only by it.
+  ACME issuance, reachability from outside).
 - **Real-Caddy CI, opt-in** (kata pxrx; `.github/workflows/caddy-integration.yml`,
   run via a `[ci caddy]` commit-message token or manual dispatch, not on every
   push). With a real `caddy` binary on PATH,
@@ -130,15 +129,32 @@ fly deploy
   unmodified `bootstrap-caddy.json.example`, so the shipped template is
   accepted and provisioned (not merely well-formed JSON). The test Caddy runs
   on loopback ephemeral ports with automatic HTTPS off.
-- **Static checks, no container:** `entrypoint.sh` passes `bash -n`; its `sed`
-  templating was checked against the template for the default and a
-  non-default hostname/port; the Dockerfile builds.
+- **Containerized end to end, opt-in** (kata 4xca;
+  `scripts/e2e-edge-headscale.sh`, in CI as `.github/workflows/edge-e2e.yml`
+  via a `[ci edge]` commit-message token or manual dispatch). It boots this
+  image unmodified through `entrypoint.sh` against a throwaway
+  [headscale](https://headscale.net) tailnet, plus a backend container running
+  the real tailport binary in tmux. It then publishes through the TUI, once
+  with MagicDNS off and once on. It proves:
+  - the `sed`-generated `admin.origins` accept tailport's `Host` (by name, and
+    by tailnet IP with the name in `Host`);
+  - `tailscale serve` forwards the `Host` header to the backend;
+  - the route dials the backend's tailnet IP without MagicDNS and its name
+    with it;
+  - a public HTTPS request through the edge reaches the app, and `d` removes
+    the route again.
 
-**Not proven in CI** (kata 4xca, open): anything involving the container
-itself or a tailnet. That is a containerized end-to-end publish (tailscaled +
-Caddy). Two hinges are covered only by the live deploy, not CI: (a) the
-env-derived `admin.origins` *accepting* tailport's `Host` header (the test
-validates the template, but not the entrypoint's `sed`-generated output booted
-under `caddy run`), and (b) `tailscale serve` forwarding the `Host` header to
-the backend. The CI job also does not exercise `entrypoint.sh`, `tailscale up`,
-ACME issuance, or Fly itself.
+  The only change from a real deploy is the bootstrap: it issues
+  certificates from Caddy's internal CA instead of ACME.
+- **Static checks:** `entrypoint.sh` passes `bash -n`; its `sed` templating
+  was checked against the template for the default and a non-default
+  hostname/port.
+
+**Not proven in CI:** ACME issuance, Fly itself (raw-TCP passthrough, volumes),
+and Tailscale's hosted control plane. The harness uses headscale, which
+mirrors how Tailscale reports MagicDNS but is not the same server. Those parts
+rest on the live deploy above.
+
+`TS_LOGIN_SERVER` (optional) points the edge at a self-hosted control server
+such as headscale instead of Tailscale's (`tailscale up --login-server`). The
+harness above runs the edge that way.

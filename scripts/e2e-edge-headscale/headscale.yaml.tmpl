@@ -1,0 +1,56 @@
+# Throwaway headscale control server for scripts/e2e-edge-headscale.sh
+# (kata 4xca/e055). __MAGIC_DNS__ is replaced with true or false by the run
+# script. Nothing here is a production setting.
+server_url: http://tpe2e-headscale:8080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: false
+  # Peers on one container network connect directly; the public DERP map
+  # is only the fallback relay.
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  paths: []
+  auto_update_enabled: false
+disable_check_updates: true
+node:
+  expiry: 0
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+log:
+  level: info
+  format: text
+policy:
+  mode: file
+  path: ""
+dns:
+  # The variable under test. Off mirrors a tailnet with MagicDNS disabled:
+  # nodes still get a machine name under base_domain, but nothing resolves it.
+  magic_dns: __MAGIC_DNS__
+  base_domain: tail.test
+  # Keep each container's own resolver, so MagicDNS is the only way a
+  # tailnet name could ever resolve.
+  override_local_dns: false
+  nameservers:
+    global: []
+    split: {}
+  search_domains: []
+  extra_records: []
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+logtail:
+  enabled: false
+taildrop:
+  enabled: false

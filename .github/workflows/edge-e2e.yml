@@ -1,0 +1,32 @@
+name: edge-e2e
+
+# Opt-in job (kata 4xca): scripts/e2e-edge-headscale.sh boots a throwaway
+# headscale tailnet, the real packaging/caddy-edge image and a backend running
+# the real tailport binary, then publishes through the TUI with MagicDNS off
+# and on and checks the edge route and a public HTTPS request end to end.
+# Same gate style as caddy-integration.yml: it runs only for a pushed commit
+# whose message contains the literal token `[ci edge]`, or a manual run from
+# the Actions tab (workflow_dispatch). A normal push does NOT start it.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  edge:
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci edge]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          # Newest patch of go.mod's floor, matching the other workflows (tvyh).
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: edge end-to-end (headscale, MagicDNS off and on)
+        env:
+          TPE2E_RUNTIME: docker
+        run: scripts/e2e-edge-headscale.sh both
