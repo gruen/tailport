@@ -3909,6 +3909,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.fqdn != "" {
 			hadFQDN := m.fqdn != ""
 			m.fqdn = msg.fqdn
+			rebuild := false
+			// The tailnet machine name replaces the OS hostname New() started
+			// with (kata zva9): they differ after `tailscale up --hostname`, an
+			// admin-console rename or a -1 clash suffix, and only the tailnet
+			// name is reachable.
+			if l := shortLabel(msg.fqdn); l != m.host {
+				m.host = l
+				rebuild = true
+			}
 			// Resolve the session's tailnet addressing ONCE, from the same
 			// status read (kata e055): tailnet.addressing plus whether this
 			// tailnet has MagicDNS on. Every names-vs-IPs decision reads it.
@@ -3917,18 +3926,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.addressing = m.cfg.TailnetAddressing().Resolve(msg.tailnet.MagicDNS, msg.tailnet.MagicDNSKnown)
 				// Rows built before this landed used names; rebuild so tailnet
 				// URLs reflect the resolved addressing (kata 690y).
-				rebuild := m.rebuildItems()
-				if !hadFQDN {
-					return m, tea.Batch(rebuild, m.pollPublishedCmd())
-				}
-				return m, rebuild
+				rebuild = true
+			}
+			var cmds []tea.Cmd
+			if rebuild {
+				cmds = append(cmds, m.rebuildItems())
 			}
 			// The Init poll fired before fqdn resolved, so it couldn't know our
 			// short label. Now that we do, re-poll once so published markers
 			// appear promptly instead of waiting a full 15s tick.
 			if !hadFQDN {
-				return m, m.pollPublishedCmd()
+				cmds = append(cmds, m.pollPublishedCmd())
 			}
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 

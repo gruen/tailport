@@ -1021,3 +1021,29 @@ func TestGatherResolvesUnattributedTailnetRows(t *testing.T) {
 		t.Errorf("serve state unknown must drop unattributed rows: %+v", rows)
 	}
 }
+
+// TestGatherUsesTailnetMachineName (kata zva9): the serve row's URL uses the
+// tailnet machine name from the FQDN, not the OS hostname, which differs after
+// `tailscale up --hostname=…` or an admin-console rename.
+func TestGatherUsesTailnetMachineName(t *testing.T) {
+	osHost, _ := os.Hostname()
+	if osHost == "appbox-zva9" {
+		t.Skip("OS hostname collides with the test's tailnet name")
+	}
+	rows, err := gatherFrom(config.Config{}, gatherSources{
+		listPorts: func() ([]portscan.Port, error) {
+			return []portscan.Port{{Number: 18999, Process: "caddy", BindScope: portscan.ScopeLoopback}}, nil
+		},
+		tailnet: func() (tsserve.Tailnet, error) {
+			return tsserve.Tailnet{FQDN: "appbox-zva9.tail.test", MagicDNS: true, MagicDNSKnown: true}, nil
+		},
+		tailscaleStatus: func() ([]int, map[int]int, error) { return []int{18999}, nil, nil },
+		discoverTunnels: func(config.Config) []Tunnel { return nil },
+	})
+	if err != nil {
+		t.Fatalf("gatherFrom: %v", err)
+	}
+	if len(rows) != 1 || rows[0].URL != "http://appbox-zva9:18999" {
+		t.Errorf("rows = %+v, want one serve row at http://appbox-zva9:18999", rows)
+	}
+}

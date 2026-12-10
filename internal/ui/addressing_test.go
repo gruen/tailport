@@ -2,6 +2,7 @@ package ui
 
 import (
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gruen/tailport/internal/caddyedge"
 	"github.com/gruen/tailport/internal/config"
+	"github.com/gruen/tailport/internal/portscan"
 	"github.com/gruen/tailport/internal/tsserve"
 )
 
@@ -352,6 +354,42 @@ func TestIPDialTakeoverNamesOwnerAndKeepsDial(t *testing.T) {
 	for _, h := range rt.Handle {
 		if h.Handler == "reverse_proxy" && h.Headers.Request.Set["Host"][0] != "dev-box:8080" {
 			t.Errorf("take-over Host = %v, want dev-box:8080", h.Headers.Request.Set["Host"])
+		}
+	}
+}
+
+// TestFqdnMsgUsesTailnetMachineName (kata zva9): the OS hostname New() starts
+// with is replaced by the tailnet machine name once the FQDN arrives, so a
+// node joined with `tailscale up --hostname=appbox` (OS hostname anything
+// else) shows and copies http://appbox:<port>, not an unreachable name.
+func TestFqdnMsgUsesTailnetMachineName(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := New(config.Config{})
+	m.host = "d0a6f52f6c35" // the OS hostname of a container, say
+	m = mustUpdate(t, m, refreshMsg{
+		ports:  []portscan.Port{{Number: 18999, Process: "caddy", BindScope: portscan.ScopeLoopback}},
+		active: map[int]bool{18999: true}, funnel: map[int]int{},
+	})
+	m.showAllPorts = true
+	m.rebuildItems()
+	m = mustUpdate(t, m, fqdnMsg{fqdn: "appbox.tail.test", tailnet: tsserve.Tailnet{FQDN: "appbox.tail.test", MagicDNS: true, MagicDNSKnown: true}})
+	if m.host != "appbox" {
+		t.Fatalf("m.host = %q, want the tailnet machine name appbox", m.host)
+	}
+	var urls []string
+	for _, it := range m.list.Items() {
+		if p, ok := it.(portItem); ok && p.port.Number == 18999 {
+			for _, r := range p.routes() {
+				urls = append(urls, r.url)
+			}
+		}
+	}
+	if !slices.Contains(urls, "http://appbox:18999") {
+		t.Errorf("route URLs = %v, want http://appbox:18999", urls)
+	}
+	for _, u := range urls {
+		if strings.Contains(u, "d0a6f52f6c35") {
+			t.Errorf("route URL %q still uses the OS hostname", u)
 		}
 	}
 }

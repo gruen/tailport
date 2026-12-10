@@ -231,6 +231,11 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 	host, _ := os.Hostname()
 	tn, _ := src.tailnet()
 	fqdn := tn.FQDN
+	// The tailnet machine name, not the OS hostname, when tailscale knows it
+	// (kata zva9): they differ after `tailscale up --hostname` or a rename.
+	if l, _, _ := strings.Cut(fqdn, "."); l != "" {
+		host = l
+	}
 	addr := TailnetAddr{Addressing: cfg.TailnetAddressing().Resolve(tn.MagicDNS, tn.MagicDNSKnown), SelfIPv4: tn.SelfIPv4}
 	tunnels := src.discoverTunnels(cfg)
 	published := gatherPublished(cfg, tn)
