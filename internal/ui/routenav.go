@@ -65,6 +65,7 @@ func (i portItem) serviceState() serviceState {
 		fqdn:          i.fqdn,
 		addressing:    i.addressing,
 		selfIPv4:      i.selfIPv4,
+		lan:           i.lan,
 	}
 }
 

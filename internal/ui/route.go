@@ -40,13 +40,14 @@ const (
 
 // route is one reachable (or degraded) path to a service.
 type route struct {
-	kind     routeKind
-	url      string // copyable address; "" for offline, a still-starting tunnel, or a foreign one
-	auth     bool   // publish (caddy) route behind shared basic-auth
-	needsDNS bool   // tailnet serve route shown by NAME while addressing is IP (kata 690y): the name must resolve (MagicDNS or a hosts entry)
-	served   bool   // tailnet route provenance: true = via `tailscale serve`, false = via a wide/tailnet-IP bind
-	stale    bool   // administratively present but not functionally live: tailnet served-but-nothing-listening (a dangling forward), OR a tunnel with zero ready edge connections (kata aprt)
-	foreign  bool   // tunnel only (kata aprt): a cloudflared tailport does NOT own covers this port -- surfaced as drift, never signalled or touched
+	kind      routeKind
+	url       string // copyable address; "" for offline, a still-starting tunnel, or a foreign one
+	auth      bool   // publish (caddy) route behind shared basic-auth
+	needsMDNS bool   // LAN route shown by NAME with no mDNS responder answering (lan.addressing mdns, kata 8tvd): the name needs avahi/Bonjour
+	needsDNS  bool   // tailnet serve route shown by NAME while addressing is IP (kata 690y): the name must resolve (MagicDNS or a hosts entry)
+	served    bool   // tailnet route provenance: true = via `tailscale serve`, false = via a wide/tailnet-IP bind
+	stale     bool   // administratively present but not functionally live: tailnet served-but-nothing-listening (a dangling forward), OR a tunnel with zero ready edge connections (kata aprt)
+	foreign   bool   // tunnel only (kata aprt): a cloudflared tailport does NOT own covers this port -- surfaced as drift, never signalled or touched
 	// routePaused only (kata p2r5): the remembered program behind the paused
 	// serve, and whether a DIFFERENT program is listening on the port now.
 	pausedExe, pausedCwd string
@@ -93,6 +94,18 @@ type serviceState struct {
 	// value ("" reads as names), selfIPv4 this node's tailnet IPv4 ("" unknown).
 	addressing config.Addressing
 	selfIPv4   string
+	// lan (kata 8tvd) is the session's LAN addressing: the knob, this
+	// machine's primary LAN IPv4 and the .local name resolved for it.
+	lan lanInfo
+}
+
+// lanInfo is the LAN half of a serviceState; the zero value is "no LAN
+// address known", which yields no wildcard-gained LAN row.
+type lanInfo struct {
+	mode     config.LANAddressing // "" reads as auto
+	ip       string               // primary LAN IPv4, "" when none
+	name     string               // <name>.local ("" until resolved)
+	answered bool                 // a responder vouched for name
 }
 
 // routesFor derives the ordered route list for one service from its live
@@ -123,9 +136,20 @@ func routesFor(s serviceState) []route {
 
 	// 2. LAN: a specific non-tailnet bind IP is only reachable at that
 	// address -- no localhost/tailnet fallback applies. Independent of
-	// loopbackUp: a loopback+LAN service gets BOTH routes (t12m).
-	if s.bindScope == portscan.ScopeLAN && s.listening && s.bindHost != "" {
-		routes = append(routes, route{kind: routeLAN, url: addressFor(s.bindHost, s.port)})
+	// loopbackUp: a loopback+LAN service gets BOTH routes (t12m). A wildcard
+	// bind is on the LAN too (kata 8tvd), at this machine's primary LAN
+	// address, unless lan.addressing is off. The host comes from
+	// config.LANAddressing.LANURLHost (name only when it was resolved for the
+	// very IP shown).
+	if s.listening {
+		switch {
+		case s.bindScope == portscan.ScopeLAN && s.bindHost != "":
+			h, hint := s.lan.mode.LANURLHost(s.bindHost, s.lan.ip, s.lan.name, s.lan.answered)
+			routes = append(routes, route{kind: routeLAN, url: addressFor(h, s.port), needsMDNS: hint})
+		case s.bindScope == portscan.ScopeWildcard && s.lan.ip != "" && s.lan.mode != config.LANOff:
+			h, hint := s.lan.mode.LANURLHost(s.lan.ip, s.lan.ip, s.lan.name, s.lan.answered)
+			routes = append(routes, route{kind: routeLAN, url: addressFor(h, s.port), needsMDNS: hint})
+		}
 	}
 
 	// 3. tailnet (at most one): requires tailnet identity to build a URL at

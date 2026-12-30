@@ -1047,3 +1047,87 @@ func TestGatherUsesTailnetMachineName(t *testing.T) {
 		t.Errorf("rows = %+v, want one serve row at http://appbox-zva9:18999", rows)
 	}
 }
+
+// Kata 8tvd: an app bound to one specific LAN IP gets a "LAN (app bound)"
+// row, the LAN counterpart of ModeTailnet. Wildcard binds are not listed (the
+// TUI's full list shows their LAN route), so off changes nothing here.
+func TestBuildLANRows(t *testing.T) {
+	ports := []portscan.Port{
+		{Number: 3000, Process: "node", BindScope: portscan.ScopeWildcard},
+		{Number: 5173, Process: "vite", BindScope: portscan.ScopeLoopback},
+		{Number: 8080, Process: "web", BindScope: portscan.ScopeWildcard}, // also served
+		{Number: 9000, Process: "other", BindScope: portscan.ScopeLAN, BindHost: "10.9.9.9"},
+		{Number: 48203, Process: "python3", BindScope: portscan.ScopeLAN, BindHost: "192.168.1.224"},
+	}
+	lan := func(mode config.LANAddressing, answered bool) TailnetAddr {
+		return TailnetAddr{LAN: LANAddr{Mode: mode, IP: "192.168.1.224", Name: "lysander.local", Answered: answered}}
+	}
+	serve := Row{Port: 8080, Process: "web", Mode: ModeServe, URL: "http://lysander:8080"}
+	other := Row{Port: 9000, Process: "other", Mode: ModeLAN, URL: "http://10.9.9.9:9000"}
+	byIP := Row{Port: 48203, Process: "python3", Mode: ModeLAN, URL: "http://192.168.1.224:48203"}
+	byName := Row{Port: 48203, Process: "python3", Mode: ModeLAN, URL: "http://lysander.local:48203"}
+	cases := []struct {
+		name string
+		addr TailnetAddr
+		want []Row
+	}{
+		{"auto, no responder: IP", lan(config.LANAuto, false), []Row{serve, other, byIP}},
+		{"auto, responder: name only for the primary IP", lan(config.LANAuto, true), []Row{serve, other, byName}},
+		{"mdns, no responder: name + hint", lan(config.LANMDNS, false), []Row{serve, other,
+			{Port: 48203, Process: "python3", Mode: ModeLAN, URL: "http://lysander.local:48203", NeedsMDNS: true}}},
+		{"ip", lan(config.LANIP, true), []Row{serve, other, byIP}},
+		{"off keeps LAN-IP binds", lan(config.LANOff, true), []Row{serve, other, byIP}},
+		{"no LAN address known", TailnetAddr{}, []Row{serve, other, byIP}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := BuildAddressed(ports, []int{8080}, nil, nil, nil, "lysander", "lysander.tailnet.ts.net", tc.addr)
+			if !reflect.DeepEqual(rows, tc.want) {
+				t.Fatalf("rows = %+v\nwant   %+v", rows, tc.want)
+			}
+		})
+	}
+	v6 := BuildAddressed([]portscan.Port{{Number: 7000, Process: "x", BindScope: portscan.ScopeLAN, BindHost: "fd00::5"}}, nil, nil, nil, nil, "h", "", TailnetAddr{})
+	if len(v6) != 1 || v6[0].URL != "http://[fd00::5]:7000" {
+		t.Errorf("IPv6 LAN row = %+v, want http://[fd00::5]:7000", v6)
+	}
+	rows := BuildAddressed(ports, nil, nil, nil, nil, "lysander", "x", lan(config.LANMDNS, false))
+	var buf bytes.Buffer
+	WriteTable(&buf, rows)
+	if !strings.Contains(buf.String(), "LAN (app bound)") || !strings.Contains(buf.String(), NeedsMDNSNote) {
+		t.Errorf("table = %q", buf.String())
+	}
+	buf.Reset()
+	if err := WriteJSON(&buf, rows); err != nil || !strings.Contains(buf.String(), `"mode": "lan"`) {
+		t.Errorf("json = %q err=%v", buf.String(), err)
+	}
+}
+
+// gatherFrom threads the ports and the injected LAN source through to the rows.
+func TestGatherFromLAN(t *testing.T) {
+	var got []portscan.Port
+	rows, err := gatherFrom(config.Config{LAN: config.LANConfig{Addressing: "auto"}}, gatherSources{
+		listPorts: func() ([]portscan.Port, error) {
+			return []portscan.Port{
+				{Number: 3000, Process: "node", BindScope: portscan.ScopeWildcard},
+				{Number: 4000, Process: "py", BindScope: portscan.ScopeLAN, BindHost: "10.0.0.5"},
+			}, nil
+		},
+		tailnet:         func() (tsserve.Tailnet, error) { return tsserve.Tailnet{FQDN: "h.t.ts.net"}, nil },
+		tailscaleStatus: func() ([]int, map[int]int, error) { return nil, nil, nil },
+		discoverTunnels: func(config.Config) []Tunnel { return nil },
+		lan: func(m config.LANAddressing, ports []portscan.Port) LANAddr {
+			got = ports
+			return LANAddr{Mode: m, IP: "10.0.0.5", Name: "h.local", Answered: true}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("lan source saw %d ports, want 2", len(got))
+	}
+	if len(rows) != 1 || rows[0].Mode != ModeLAN || rows[0].URL != "http://h.local:4000" {
+		t.Fatalf("rows = %+v, want one LAN row at http://h.local:4000", rows)
+	}
+}

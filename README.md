@@ -139,14 +139,15 @@ update through their package manager instead.
 ## What you see
 
 Run `tailport`. It scans locally listening TCP ports — it never scans the
-network — and shows each service as a small record: a header line (port number,
-name, ★/🔒 badges) followed by one **route** sub-row for every way that service
-is reachable right now:
+network (on Linux it sends one mDNS query, about this machine's own name only;
+see [LAN addressing](#lan-addressing)) — and shows each service as a small
+record: a header line (port number, name, ★/🔒 badges) followed by one
+**route** sub-row for every way that service is reachable right now:
 
 | Route | Meaning |
 | --- | --- |
 | `localhost` | Loopback only — not exposed |
-| `LAN` | Bound to a specific LAN IP |
+| `LAN` | Reachable on your local network: bound to a specific LAN IP, or bound to every interface (`0.0.0.0` / `::`) and shown at this machine's primary LAN address |
 | `tailnet` | Reachable on your tailnet (already, or via `tailscale serve`) |
 | `ts.net` | Funnelled to the public internet |
 | `caddy` | Published to a custom public hostname |
@@ -479,6 +480,67 @@ tailport machine sharing the edge, are listed and managed correctly, and
 republishing a route moves it to the current mode in place. A value other than
 `auto`, `magicdns` or `ip` is treated as `auto`, and the TUI shows a one-time
 warning toast naming it.
+
+### LAN addressing
+
+A port bound to every interface (`0.0.0.0` or `::` — the default for Node, Go's
+`:PORT` and Python servers) is reachable on your local network as well as on
+localhost and the tailnet, so it gets a `LAN` route (`◔`) between `localhost`
+and `tailnet`. A `lan:` block holds one setting, `addressing` (default `auto`),
+which picks the host of LAN URLs:
+
+```yaml
+lan:
+    # How the LAN route of a port bound to every interface (0.0.0.0 / ::)
+    # is shown: auto uses http://<name>.local when this machine's mDNS
+    # responder (avahi, Bonjour) answers for it, else the LAN IP; mdns
+    # always shows the name (with a hint when nothing answers); ip always
+    # shows the IP; off hides that row. A port bound to one specific LAN
+    # IP keeps its row. tailport sees the bind, not your host firewall.
+    # Default auto.
+    addressing: auto
+```
+
+- **`auto`** — `http://<name>.local:<port>` when this machine's mDNS responder
+  answers for its own name, otherwise `http://<LAN IP>:<port>` (no hint; an IP
+  just works).
+- **`mdns`** — always the name. When nothing answers, the row shows the name
+  plus a dim hint, `· name needs mDNS (avahi or Bonjour)`.
+- **`ip`** — always the IP.
+- **`off`** — hides the LAN row that wide binds gain. A port bound only to a
+  specific LAN IP keeps its row, since it is that port's only route.
+
+A value other than `auto`, `mdns`, `ip` or `off` is treated as `auto`, and the
+TUI shows a one-time warning toast naming it.
+
+`tailport status` lists an app bound to one specific LAN IP as `LAN (app bound)`
+(`"mode": "lan"` in `--json`), the LAN counterpart of `tailnet (app bound)`.
+Like that mode, it leaves out wide-bound apps, since that would be every
+merely-listening port; the TUI's full list shows their LAN routes.
+
+The address is this machine's primary LAN IPv4: an up, multicast-capable,
+non-loopback, non-point-to-point interface, ignoring `tailscale0`/`utun*`,
+container and VM networks (Docker, Podman, libvirt, LXC/Incus, Kubernetes CNIs,
+VirtualBox, VMware, Parallels), ZeroTier, macOS `bridge*`/`awdl0`/`llw0`, and
+link-local and `100.64.0.0/10` addresses. A private address beats a public one; the interface owning the
+default route breaks remaining ties, so a full-tunnel VPN cannot win. It is
+re-read every few seconds. A port bound to one specific LAN IP shows the name
+only when that IP is the address the name was resolved for.
+
+How the name is found: on macOS tailport runs `scutil --get LocalHostName`
+(no network traffic). On Linux it sends **one** mDNS query, a reverse lookup of
+the primary LAN IP to `224.0.0.251:5353`. The TUI repeats it every five minutes,
+and at once when the LAN address changes. `tailport status` sends it only when
+a port is bound to exactly that IP. tailport accepts an answer only from one of
+this machine's own addresses, so another device cannot supply your name. It
+never probes other machines: the query asks about this machine alone, and with
+`ip` or `off` it sends nothing. Without a responder (avahi, or systemd-resolved
+with `MulticastDNS=yes`) nothing answers and `auto` shows the IP.
+
+**Firewall.** tailport sees how a port is bound, not your host firewall. A `LAN`
+row means the app listens on the network; a firewall such as Fedora's
+firewalld, which blocks inbound LAN traffic by default, can still stop other
+devices from reaching it.
 
 ### Status markers
 
@@ -907,7 +969,9 @@ scope.)
 ## How it works
 
 - **Port discovery:** `ss -H -t -l -n -p` on Linux, `lsof -iTCP -sTCP:LISTEN -n
-  -P` on macOS, run locally — tailport never scans the network. A listener on
+  -P` on macOS, run locally — tailport never scans the network (on Linux it
+  sends one mDNS query about this machine's own name; see
+  [LAN addressing](#lan-addressing)). A listener on
   your node's tailnet IP is either tailscaled's own `serve` proxy or an app
   that bound that address itself. If the scanner can name its owner, that
   decides it (tailscaled, or the macOS Tailscale app's network extension, is

@@ -19,8 +19,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/gruen/tailport/internal/caddyedge"
 	"github.com/gruen/tailport/internal/cftunnel"
 	"github.com/gruen/tailport/internal/config"
+	"github.com/gruen/tailport/internal/lanaddr"
 	"github.com/gruen/tailport/internal/portscan"
 	"github.com/gruen/tailport/internal/tsserve"
 )
@@ -73,6 +76,14 @@ const (
 	// before it. (Wildcard-bound apps are not listed: that is every
 	// merely-listening port, which the TUI's full list is for.)
 	ModeTailnet Mode = "tailnet"
+	// ModeLAN is an app that bound one specific LAN IP itself (kata 8tvd),
+	// the LAN counterpart of ModeTailnet: reachable on the local network at
+	// that address, shown by this machine's .local name when lan.addressing
+	// allows it and the name was resolved for that very IP, else by the IP.
+	// Like ModeTailnet, wildcard-bound apps are not listed (the TUI's full list
+	// shows their LAN route), so lan.addressing off changes nothing here. A
+	// documented ADDITIVE schema value; it sits beside a port's other rows.
+	ModeLAN Mode = "lan"
 )
 
 // Row is one exposed port in the report. Field names and types are the
@@ -105,6 +116,9 @@ type Row struct {
 	// addressing is IP (kata 690y; serve 404s an IP Host). Display-only: it
 	// is not part of the JSON schema.
 	NeedsDNS bool `json:"-"`
+	// NeedsMDNS marks a LAN row shown by name under lan.addressing mdns while
+	// nothing answers for it (kata 8tvd). Display-only, not in the JSON.
+	NeedsMDNS bool `json:"-"`
 	// Auth reports whether basic auth is enforced at the Caddy edge for this
 	// row. Only ever true for a ModePublish row (auth is a publish-only
 	// concept; ModeServe/ModeFunnel/ModeTunnel rows always carry false).
@@ -192,6 +206,7 @@ func Gather(cfg config.Config) ([]Row, error) {
 		tailnet:         tsserve.ReadTailnet,
 		tailscaleStatus: tsserve.Status,
 		discoverTunnels: gatherTunnels,
+		lan:             gatherLAN,
 	})
 }
 
@@ -208,6 +223,27 @@ type gatherSources struct {
 	tailnet         func() (tsserve.Tailnet, error) // one status read: FQDN + addressing facts (kata e055)
 	tailscaleStatus func() ([]int, map[int]int, error)
 	discoverTunnels func(config.Config) []Tunnel
+	lan             func(config.LANAddressing, []portscan.Port) LANAddr // primary LAN address + .local name (kata 8tvd); nil = none
+}
+
+// gatherLAN resolves the LAN half of a report. The mDNS lookup is synchronous
+// (one short query on Linux, up to about a second when nothing answers), so it
+// runs only when a row could use the name: some port bound to exactly the
+// primary LAN IP, under auto or mdns.
+func gatherLAN(mode config.LANAddressing, ports []portscan.Port) LANAddr {
+	ip := lanaddr.Primary()
+	l := LANAddr{Mode: mode, IP: ip}
+	if ip == "" || (mode != config.LANAuto && mode != config.LANMDNS) {
+		return l
+	}
+	for _, p := range ports {
+		if p.BindScope == portscan.ScopeLAN && p.BindHost == ip {
+			n := lanaddr.Lookup(ip)
+			l.Name, l.Answered = n.Host, n.Answered
+			break
+		}
+	}
+	return l
 }
 
 // gatherFrom is Gather with every live, environment-dependent read injected
@@ -237,6 +273,9 @@ func gatherFrom(cfg config.Config, src gatherSources) ([]Row, error) {
 		host = l
 	}
 	addr := TailnetAddr{Addressing: cfg.TailnetAddressing().Resolve(tn.MagicDNS, tn.MagicDNSKnown), SelfIPv4: tn.SelfIPv4}
+	if src.lan != nil {
+		addr.LAN = src.lan(cfg.LANAddressing(), ports)
+	}
 	tunnels := src.discoverTunnels(cfg)
 	published := gatherPublished(cfg, tn)
 	active, funnel, err := src.tailscaleStatus()
@@ -473,6 +512,18 @@ func Build(ports []portscan.Port, active []int, funnel map[int]int, published ma
 type TailnetAddr struct {
 	Addressing config.Addressing
 	SelfIPv4   string
+	// LAN (kata 8tvd) is the LAN addressing for ModeLAN rows; the zero value
+	// shows every LAN row by its bind IP.
+	LAN LANAddr
+}
+
+// LANAddr is the LAN half of a report: the lan.addressing knob, this machine's
+// primary LAN IPv4 ("" = none), and the .local name resolved for it.
+type LANAddr struct {
+	Mode     config.LANAddressing
+	IP       string
+	Name     string
+	Answered bool
 }
 
 // BuildAddressed is Build with an explicit tailnet addressing. Under IP
@@ -518,8 +569,26 @@ func BuildAddressed(ports []portscan.Port, active []int, funnel map[int]int, pub
 		exposed[p] = true
 	}
 
-	numbers := make([]int, 0, len(exposed))
+	// An app bound to one specific LAN IP is on the local network by its own
+	// bind (kata 8tvd), the LAN counterpart of ModeTailnet above. Wildcard
+	// binds are not listed, for the same reason ModeTailnet skips them.
+	lanRow := map[int]Row{}
+	for _, p := range ports {
+		if p.BindScope == portscan.ScopeLAN && p.BindHost != "" {
+			h, hint := addr.LAN.Mode.LANURLHost(p.BindHost, addr.LAN.IP, addr.LAN.Name, addr.LAN.Answered)
+			lanRow[p.Number] = Row{Port: p.Number, Process: p.Process, Mode: ModeLAN, URL: "http://" + net.JoinHostPort(h, strconv.Itoa(p.Number)), NeedsMDNS: hint}
+		}
+	}
+
+	all := make(map[int]bool, len(exposed)+len(lanRow))
 	for p := range exposed {
+		all[p] = true
+	}
+	for p := range lanRow {
+		all[p] = true
+	}
+	numbers := make([]int, 0, len(all))
+	for p := range all {
 		numbers = append(numbers, p)
 	}
 	sort.Ints(numbers)
@@ -531,6 +600,13 @@ func BuildAddressed(ports []portscan.Port, active []int, funnel map[int]int, pub
 		pub, isPublished := published[n]
 		portTunnels := tunnelsByPort[n]
 
+		// Narrow -> wide, like the TUI: the LAN row leads the port's rows.
+		if r, ok := lanRow[n]; ok {
+			rows = append(rows, r)
+		}
+		if !exposed[n] {
+			continue
+		}
 		if isFunnel {
 			rows = append(rows, Row{Port: n, Process: process, Mode: ModeFunnel, URL: tsserve.PublicURL(fqdn, pubPort)})
 		}
@@ -608,11 +684,16 @@ const (
 	modePublishText = "PUBLISH (edge, public)"
 	modeTunnelText  = "TUNNEL (cloudflare, public)"
 	modeTailnetText = "tailnet (app bound)"
+	modeLANText     = "LAN (app bound)"
 )
 
 // NeedsDNSNote is the line WriteTable appends when a serve row's name URL must
 // resolve while tailnet addressing is IP (kata 690y).
 const NeedsDNSNote = "note: serve rows keep the machine name (tailscale serve rejects an IP); the name needs DNS (MagicDNS or a hosts-file entry)."
+
+// NeedsMDNSNote is the line WriteTable appends when a LAN row shows a .local
+// name nothing on this machine answers for (lan.addressing mdns, kata 8tvd).
+const NeedsMDNSNote = "note: LAN rows show the machine's .local name, but nothing answers for it; the name needs mDNS (avahi or Bonjour)."
 
 // pendingHostnameNote is what WriteTable shows in a tunnel row's URL cell
 // while the hostname isn't known yet (a quick tunnel that hasn't connected).
@@ -636,7 +717,7 @@ func WriteTable(w io.Writer, rows []Row) {
 		return
 	}
 
-	needsDNS := false
+	needsDNS, needsMDNS := false, false
 	var buf strings.Builder
 	tw := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "MODE\tPORT\tPROCESS\tURL")
@@ -651,6 +732,8 @@ func WriteTable(w io.Writer, rows []Row) {
 			mode = modeTunnelText
 		case ModeTailnet:
 			mode = modeTailnetText
+		case ModeLAN:
+			mode = modeLANText
 		}
 		process := r.Process
 		if process == "" {
@@ -662,6 +745,7 @@ func WriteTable(w io.Writer, rows []Row) {
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", mode, r.Port, process, url)
 		needsDNS = needsDNS || r.NeedsDNS
+		needsMDNS = needsMDNS || r.NeedsMDNS
 	}
 	tw.Flush()
 
@@ -678,5 +762,8 @@ func WriteTable(w io.Writer, rows []Row) {
 	fmt.Fprint(w, out)
 	if needsDNS {
 		fmt.Fprintln(w, NeedsDNSNote)
+	}
+	if needsMDNS {
+		fmt.Fprintln(w, NeedsMDNSNote)
 	}
 }

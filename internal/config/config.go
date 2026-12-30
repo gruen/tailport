@@ -367,6 +367,96 @@ func (c Config) AddressingWarnings() []string {
 	return nil
 }
 
+// LANAddressing is the lan.addressing knob (kata 8tvd): how tailport shows the
+// LAN route of a port. It mirrors Addressing (tailnet.addressing).
+type LANAddressing string
+
+const (
+	// LANAuto (default) shows <name>.local when this machine's mDNS responder
+	// answers for it, else the LAN IP (no hint: an IP just works).
+	LANAuto LANAddressing = "auto"
+	// LANMDNS always shows the name; with no responder it adds a hint.
+	LANMDNS LANAddressing = "mdns"
+	// LANIP always shows the LAN IP.
+	LANIP LANAddressing = "ip"
+	// LANOff hides the LAN row a wildcard bind gains. A bind to one specific
+	// LAN IP keeps its row (its only route).
+	LANOff LANAddressing = "off"
+)
+
+// ParseLANAddressing parses a lan.addressing value, case-insensitively.
+// Blank is the default (LANAuto, ok); anything unknown is LANAuto, ok=false.
+func ParseLANAddressing(v string) (LANAddressing, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", string(LANAuto):
+		return LANAuto, true
+	case string(LANMDNS):
+		return LANMDNS, true
+	case string(LANIP):
+		return LANIP, true
+	case string(LANOff):
+		return LANOff, true
+	default:
+		return LANAuto, false
+	}
+}
+
+// LANURLHost is the ONE decision of which host a tailport-built LAN URL uses,
+// shared by the TUI and `tailport status`. bindIP is the address the row is
+// for (a wildcard bind passes lanIP; a ScopeLAN bind its own bind IP), lanIP
+// is this machine's primary LAN IPv4 ("" unknown), name the .local name and
+// answered whether a responder vouched for it ("" name = none known).
+//
+// The name is used only when bindIP is the address the name was resolved
+// for (lanIP): a service bound to some other LAN IP keeps its IP. off still
+// returns the IP (it only hides wildcard-gained rows; the caller does that).
+// needsMDNS is true in mdns mode when the name is shown without an answer.
+func (a LANAddressing) LANURLHost(bindIP, lanIP, name string, answered bool) (host string, needsMDNS bool) {
+	if bindIP == "" || bindIP != lanIP || name == "" {
+		return bindIP, false
+	}
+	switch a {
+	case LANIP, LANOff:
+		return bindIP, false
+	case LANMDNS:
+		return name, !answered
+	default:
+		if answered {
+			return name, false
+		}
+		return bindIP, false
+	}
+}
+
+// LANConfig holds the lan.addressing knob (kata 8tvd); always present in the
+// saved config (see applyLANComments).
+type LANConfig struct {
+	// Addressing is "auto" (default), "mdns", "ip" or "off"; invalid text
+	// falls back to auto with a warning (LANAddressingWarnings).
+	Addressing string `yaml:"addressing"`
+}
+
+func (l *LANConfig) applyDefaults() {
+	if strings.TrimSpace(l.Addressing) == "" {
+		l.Addressing = string(LANAuto)
+	}
+}
+
+// LANAddressing returns the parsed lan.addressing knob (LANAuto when blank or
+// unrecognized).
+func (c Config) LANAddressing() LANAddressing {
+	a, _ := ParseLANAddressing(c.LAN.Addressing)
+	return a
+}
+
+// LANAddressingWarnings lists an unrecognized lan.addressing value.
+func (c Config) LANAddressingWarnings() []string {
+	if _, ok := ParseLANAddressing(c.LAN.Addressing); !ok {
+		return []string{fmt.Sprintf("lan.addressing %q is not auto, mdns, ip or off; using auto", c.LAN.Addressing)}
+	}
+	return nil
+}
+
 // Config is the persisted per-port registry, plus display preferences.
 type Config struct {
 	Ports map[int]PortMeta `yaml:"ports"`
@@ -379,6 +469,10 @@ type Config struct {
 	// its default + an explanatory comment -- see TailnetConfig and
 	// applyTailnetComments.
 	Tailnet TailnetConfig `yaml:"tailnet"`
+	// LAN holds the lan.addressing knob (kata 8tvd): how the LAN route of a
+	// port is addressed. Always present in the saved file with its default +
+	// an explanatory comment -- see LANConfig and applyLANComments.
+	LAN LANConfig `yaml:"lan"`
 	// Kill holds the in-app process-kill opt-in (kata q1cy), default OFF.
 	// Always present in the saved file with an explanatory comment -- see
 	// KillConfig and applyKillComments.
@@ -489,6 +583,7 @@ func Default() Config {
 	cfg.Caddy.applyDefaults()
 	cfg.Serve.applyDefaults()
 	cfg.Tailnet.applyDefaults()
+	cfg.LAN.applyDefaults()
 	t := true
 	cfg.StickyHeader = &t
 	return cfg
@@ -548,6 +643,7 @@ func Load(override string) (Config, error) {
 	// And a file from before e055 has no tailnet: block: auto in memory, the
 	// commented block on the next Save.
 	cfg.Tailnet.applyDefaults()
+	cfg.LAN.applyDefaults()
 	// A pre-existing config file from before k4cj has no sticky_header key at
 	// all, which unmarshals to a nil pointer here -- same as an explicit
 	// `sticky_header: null`. Normalize that to true (the default) rather than
@@ -613,6 +709,7 @@ func (c Config) Save() error {
 	c.Caddy.applyDefaults()
 	c.Serve.applyDefaults()
 	c.Tailnet.applyDefaults()
+	c.LAN.applyDefaults()
 	// Cloudflared.Domain is IGNORED (kata p7c5) -- see its doc comment. c is
 	// a value receiver, so clearing it here is local to THIS copy: an old
 	// config's on-disk `cloudflared.domain: <anything>` still loads fine
@@ -645,6 +742,7 @@ func (c Config) Save() error {
 	applyCloudflaredComments(&root)
 	applyServeComments(&root)
 	applyTailnetComments(&root)
+	applyLANComments(&root)
 	applyKillComments(&root)
 	applyStickyHeaderComment(&root)
 	data, err := yaml.Marshal(&root)
@@ -1149,6 +1247,25 @@ func applyTailnetComments(root *yaml.Node) {
 			"IPs when it is off; magicdns always uses names; ip always uses IPs.\n"+
 			"Names survive a tailnet rename; an IP changes if a machine is removed\n"+
 			"and re-added. Default auto.")
+}
+
+// applyLANComments sets the explanatory head comments on the lan: key and its
+// addressing knob (kata 8tvd), re-applied on every Save.
+func applyLANComments(root *yaml.Node) {
+	setKeyHeadComment(root, "lan",
+		"\nLocal-network settings.")
+	l := mappingValueNode(root, "lan")
+	if l == nil {
+		return
+	}
+	setKeyHeadComment(l, "addressing",
+		"How the LAN route of a port bound to every interface (0.0.0.0 / ::)\n"+
+			"is shown: auto uses http://<name>.local when this machine's mDNS\n"+
+			"responder (avahi, Bonjour) answers for it, else the LAN IP; mdns\n"+
+			"always shows the name (with a hint when nothing answers); ip always\n"+
+			"shows the IP; off hides that row. A port bound to one specific LAN\n"+
+			"IP keeps its row. tailport sees the bind, not your host firewall.\n"+
+			"Default auto.")
 }
 
 // applyKillComments sets the explanatory head comments on the kill: key and

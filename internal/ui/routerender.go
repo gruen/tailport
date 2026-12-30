@@ -276,6 +276,20 @@ func renderRouteLine(b blockInput, r route, i int) string {
 		}
 	}
 
+	if r.needsMDNS {
+		room, bounded := 0, false
+		if b.width > 0 {
+			bounded = true
+			room = b.width - lipgloss.Width(prefix) - lipgloss.Width(urlText) - lipgloss.Width(adorn) - 2
+		}
+		for _, h := range []string{needsMDNSHint, needsMDNSHintShort} {
+			if !bounded || lipgloss.Width(h) <= room {
+				hint = "  " + routeMutedStyle.Render(h)
+				break
+			}
+		}
+	}
+
 	var styledURL string
 	switch {
 	case selected:
@@ -298,6 +312,14 @@ func renderRouteLine(b blockInput, r route, i int) string {
 const (
 	needsDNSHint      = "· name needs DNS (MagicDNS or hosts entry)"
 	needsDNSHintShort = "· needs DNS"
+)
+
+// needsMDNSHint is the dim note on a LAN route shown by name under
+// lan.addressing mdns while nothing on this machine answers for that name
+// (kata 8tvd). Short form for narrow terminals.
+const (
+	needsMDNSHint      = "· name needs mDNS (avahi or Bonjour)"
+	needsMDNSHintShort = "· needs mDNS"
 )
 
 // routeAdornments builds the trailing, 2-space-separated adornment sequence
