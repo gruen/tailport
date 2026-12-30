@@ -1,8 +1,8 @@
 class Tailport < Formula
   desc "TUI to share local ports on your tailnet or publicly (Funnel, Caddy, Cloudflare)"
   homepage "https://github.com/gruen/tailport"
-  url "https://github.com/gruen/tailport/archive/refs/tags/v0.3.9.tar.gz"
-  sha256 "1f13e3d6a19bc16dfcf1cfe78bc001900f1a076d2719029e9497cde1875c9aac"
+  url "https://github.com/gruen/tailport/archive/refs/tags/v0.3.10.tar.gz"
+  sha256 "49df9aeb15cdd1df55036cc5975b7fea59323383fc0c48906abd18bc92344e19"
   license "MIT"
   head "https://github.com/gruen/tailport.git", branch: "main"
 
