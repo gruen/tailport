@@ -92,7 +92,7 @@ trap cleanup EXIT
 
 echo "== building tailport (CGO off) and the tpe2e-mdns image ($RT)"
 (cd "$ROOT" && CGO_ENABLED=0 go build -o "$WORK/tailport" ./cmd/tailport)
-"$RT" build -q -t tpe2e-mdns "$DIR" >/dev/null
+"$RT" build -q -t tpe2e-mdns -f "$DIR/Containerfile" "$DIR" >/dev/null
 
 teardown
 "$RT" run -d --name tpe2e-mdns --hostname "$OSNAME" "${NET[@]}" \
