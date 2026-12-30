@@ -1,0 +1,7 @@
+# The one container of scripts/e2e-lan-mdns.sh (kata 8tvd): a real avahi
+# mDNS responder plus what tailport needs to scan and render (ss from
+# iproute2, tmux), and python3 for the stand-in apps. The tailport binary is
+# bind-mounted, not baked in.
+FROM docker.io/library/alpine:3
+RUN apk add --no-cache avahi iproute2 python3 tmux bash
+COPY avahi-daemon.conf /etc/avahi/avahi-daemon.conf

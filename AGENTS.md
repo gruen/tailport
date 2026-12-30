@@ -463,6 +463,12 @@ unless one is generated from the other).
   (kata 4xca). It needs no tailnet, Fly app or domain, so "no live edge to
   test against" is not a reason to skip the round trip. Protocol, inspection
   commands and gotchas: `scripts/e2e-edge-headscale/README.md`.
+- Changes to LAN routes need the avahi harness: `internal/lanaddr`,
+  `lan.addressing`, the LAN route, status's LAN rows or the LAN QR overlay.
+  Run `scripts/e2e-lan-mdns.sh` (podman or docker), or push with `[ci lan]` /
+  dispatch `lan-e2e.yml`, and cite its PASS lines or the run URL (kata 8tvd).
+  It runs a real avahi in a container, so never install or start avahi on the
+  host to test this. Protocol and gotchas: `scripts/e2e-lan-mdns/README.md`.
 - Clean up containers on a dev box by name, only what you created (the
   harness's own `clean` mode does this). Never run `volume prune`,
   `system prune` or `image prune`: they delete other projects' data, and one

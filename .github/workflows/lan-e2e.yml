@@ -1,0 +1,32 @@
+name: lan-e2e
+
+# Opt-in job (kata 8tvd): scripts/e2e-lan-mdns.sh runs a real avahi mDNS
+# responder and the real tailport binary in one container, and checks that
+# tailport's LAN routes show avahi's .local name (status, TUI, QR overlay)
+# and fall back to the IP when nothing answers. Same gate style as
+# edge-e2e.yml: it runs only for a pushed commit whose message contains the
+# literal token `[ci lan]`, or a manual run from the Actions tab
+# (workflow_dispatch). A normal push does NOT start it.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  lan:
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ci lan]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          # Newest patch of go.mod's floor, matching the other workflows (tvyh).
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: LAN routes against real avahi
+        env:
+          TPE2E_RUNTIME: docker
+        run: scripts/e2e-lan-mdns.sh

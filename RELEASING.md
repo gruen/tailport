@@ -184,3 +184,11 @@ already documents this).
   gh workflow run edge-e2e.yml --ref main
   ```
   ACME and Fly itself stay proven only by the operator deploy, kata `9kgt`.
+- **LAN routes against real avahi (opt-in `[ci lan]`).** `lan-e2e.yml` runs
+  `scripts/e2e-lan-mdns.sh`: a real avahi responder and the real tailport
+  binary in one container, checking the `.local` name in status, the TUI and
+  the QR overlay, and the IP fallback (kata `8tvd`). Dispatch it once around a
+  release that touches LAN routes or `internal/lanaddr`:
+  ```sh
+  gh workflow run lan-e2e.yml --ref main
+  ```
