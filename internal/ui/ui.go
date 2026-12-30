@@ -5426,7 +5426,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if r.url == "" {
 				return m, m.setFlash(fmt.Sprintf(":%d %s — nothing to show yet", sel.port.Number, r.label()), flashWarn)
 			}
-			m.qr = &qrOverlay{port: sel.port.Number, label: r.label(), kind: r.kind, url: r.url}
+			m.qr = &qrOverlay{port: sel.port.Number, label: r.label(), kind: r.kind, url: r.url, ipURL: r.ipURL, needsMDNS: r.needsMDNS}
 			return m, nil
 		case "i":
 			// Copy the selected port's bare PID (kata 4ref). sel.port is
@@ -7722,7 +7722,7 @@ func keyLegendDescs(emoji bool) map[string]string {
 		"s":      "Sort the list: toggle between port number (the default, ascending)\nand name (label, else process, else \"was <proc>\", else \"?\";\ncase-insensitive, port number breaks ties). Session-only -- it\nresets to port-number order on restart.",
 		"r":      "Refresh the port list and serve status.",
 		"h":      "Show or hide the keyboard-shortcuts legend at the bottom of the\nscreen. When hidden, a single \"h show/hide key bindings\" reminder\nstays bottom-right and the reclaimed rows go back to the port list.\n(This just collapses the bar; ? opens the full help overlay.)",
-		"Q":      "Show a QR code of the selected route's URL -- exactly the URL c\ncopies -- so a phone can open it. A localhost or tailnet-only route\nis flagged as unreachable from outside this machine / your tailnet.\nesc, Q or q closes it. If the terminal is too small the URL is shown\nwith the size to enlarge to; a clipped code is never drawn.",
+		"Q":      "Show a QR code of the selected route's URL -- exactly the URL c\ncopies -- so a phone can open it. A localhost or tailnet-only route\nis flagged as unreachable from outside this machine / your tailnet.\nA LAN row shown by .local name shows two codes, by name and by IP,\nside by side, each labeled.\nesc, Q or q closes it. If the terminal is too small the URL is shown\nwith the size to enlarge to; a clipped code is never drawn.",
 		"?":      "Toggle this help. esc or q also close it.",
 		"q":      "Quit.",
 	}

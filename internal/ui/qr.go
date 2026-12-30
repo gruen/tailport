@@ -22,6 +22,11 @@ type qrOverlay struct {
 	label string
 	kind  routeKind
 	url   string
+	// LAN rows shown by name (kata fxss): ipURL is the same service by IP,
+	// drawn as a second code; needsMDNS captions the name code as needing a
+	// responder. Both are zero for every other row.
+	ipURL     string
+	needsMDNS bool
 }
 
 // qrStyle forces dark modules on a light background regardless of the
@@ -97,6 +102,8 @@ func qrHint(k routeKind) string {
 		return "only reachable on this machine"
 	case routeTailnet, routePaused:
 		return "scan from a device on your tailnet"
+	case routeLAN:
+		return "scan from a device on the same network"
 	}
 	return ""
 }
@@ -115,21 +122,112 @@ func wrapHard(s string, w int) []string {
 	return append(out, string(r))
 }
 
-// qrNeed returns the smallest terminal (cols x rows) that shows the full code
-// plus its text for a terminal currently w columns wide.
+// nameCaption labels the name code of a LAN overlay.
+func (o qrOverlay) nameCaption() string {
+	if o.needsMDNS {
+		return "by name (needs mDNS)"
+	}
+	return "by name (mDNS)"
+}
+
+const (
+	qrIPCaption = "by IP"
+	qrGap       = 4 // blank columns between side-by-side codes
+)
+
+// need returns the smallest terminal (cols x rows) that shows the full code
+// plus its text for a terminal currently w columns wide. For a two-code LAN
+// overlay this is the single-NAME-code fallback layout (both labeled URLs
+// under it); needSide gives the side-by-side size.
 func (o qrOverlay) need(w int) (int, int, [][]bool, error) {
 	grid, err := qrMatrix(o.url)
 	if err != nil {
 		return 0, 0, nil, err
 	}
 	qrW := len(grid)
-	urlLines := wrapHard(o.url, maxInt(w, qrW))
-	// Chrome: title, blank, [qr], blank, url lines, [hint], footer.
-	chrome := 2 + 1 + len(urlLines) + 1
+	tail := o.tailLines(maxInt(w, qrW))
+	// Chrome: title, blank, [qr], blank, text lines, [hint], footer.
+	chrome := 2 + 1 + len(tail) + 1
 	if qrHint(o.kind) != "" {
 		chrome++
 	}
 	return qrW, (len(grid)+1)/2 + chrome, grid, nil
+}
+
+// tailLines is the text under the (single) code, wrapped to w: the URL, or for
+// a two-code row both labeled URLs.
+func (o qrOverlay) tailLines(w int) []string {
+	var out []string
+	for _, l := range wrapHard(o.url, w) {
+		out = append(out, helpTextStyle.Render(l))
+	}
+	if o.ipURL == "" {
+		return out
+	}
+	out = append(out, helpStyle.Render(o.nameCaption()))
+	for _, l := range wrapHard(o.ipURL, w) {
+		out = append(out, helpTextStyle.Render(l))
+	}
+	return append(out, helpStyle.Render(qrIPCaption))
+}
+
+// side is the geometry of the side-by-side layout.
+type qrSide struct {
+	left, right [][]bool
+	colL, colR  int // column widths: widest of code, URL and caption
+	cols, rows  int // terminal size needed
+}
+
+// needSide sizes the side-by-side layout; ok is false for a one-code overlay.
+func (o qrOverlay) needSide() (qrSide, bool) {
+	if o.ipURL == "" {
+		return qrSide{}, false
+	}
+	l, err1 := qrMatrix(o.url)
+	r, err2 := qrMatrix(o.ipURL)
+	if err1 != nil || err2 != nil {
+		return qrSide{}, false
+	}
+	sd := qrSide{left: l, right: r}
+	sd.colL = maxInt(len(l), maxInt(len([]rune(o.url)), len(o.nameCaption())))
+	sd.colR = maxInt(len(r), maxInt(len([]rune(o.ipURL)), len(qrIPCaption)))
+	sd.cols = sd.colL + qrGap + sd.colR
+	// title, blank, [codes], blank, url, caption, hint, footer.
+	sd.rows = 2 + (maxInt(len(l), len(r))+1)/2 + 1 + 2 + 1 + 1
+	return sd, true
+}
+
+// sideView draws the two codes side by side, each with its URL and caption
+// underneath, centered in its column.
+func (o qrOverlay) sideView(sd qrSide) []string {
+	cell := func(s string, w int) string {
+		pad := w - lipgloss.Width(s)
+		if pad < 0 {
+			pad = 0
+		}
+		return strings.Repeat(" ", pad/2) + s + strings.Repeat(" ", pad-pad/2)
+	}
+	ll, rl := qrHalfBlocks(sd.left), qrHalfBlocks(sd.right)
+	n := maxInt(len(ll), len(rl))
+	gap := strings.Repeat(" ", qrGap)
+	var out []string
+	row := func(a, b string) {
+		out = append(out, cell(a, sd.colL)+gap+cell(b, sd.colR))
+	}
+	for i := 0; i < n; i++ {
+		var a, b string
+		if i < len(ll) {
+			a = ll[i]
+		}
+		if i < len(rl) {
+			b = rl[i]
+		}
+		row(a, b)
+	}
+	row("", "")
+	row(helpTextStyle.Render(o.url), helpTextStyle.Render(o.ipURL))
+	row(helpStyle.Render(o.nameCaption()), helpStyle.Render(qrIPCaption))
+	return out
 }
 
 // view draws the overlay for a terminal of w x h cells.
@@ -150,10 +248,27 @@ func (o qrOverlay) view(w, h int) string {
 		return s
 	}
 	out := []string{center(title), ""}
+	if sd, ok := o.needSide(); ok && w >= sd.cols && h >= sd.rows {
+		for _, l := range o.sideView(sd) {
+			out = append(out, center(l))
+		}
+		if hint != "" {
+			out = append(out, center(helpStyle.Render(hint)))
+		}
+		out = append(out, center(footer))
+		return strings.Join(out, "\n")
+	}
 	if w < needW || h < needH {
 		// Never draw a clipped code.
 		for _, l := range wrapHard(o.url, maxInt(w, 1)) {
 			out = append(out, helpTextStyle.Render(l))
+		}
+		if o.ipURL != "" {
+			out = append(out, helpStyle.Render(o.nameCaption()))
+			for _, l := range wrapHard(o.ipURL, maxInt(w, 1)) {
+				out = append(out, helpTextStyle.Render(l))
+			}
+			out = append(out, helpStyle.Render(qrIPCaption))
 		}
 		out = append(out, "", helpTextStyle.Render(fmt.Sprintf("enlarge the terminal to at least %d×%d to show the QR code", needW, needH)))
 		if hint != "" {
@@ -166,8 +281,8 @@ func (o qrOverlay) view(w, h int) string {
 		out = append(out, center(l))
 	}
 	out = append(out, "")
-	for _, l := range wrapHard(o.url, maxInt(w, needW)) {
-		out = append(out, center(helpTextStyle.Render(l)))
+	for _, l := range o.tailLines(maxInt(w, needW)) {
+		out = append(out, center(l))
 	}
 	if hint != "" {
 		out = append(out, center(helpStyle.Render(hint)))

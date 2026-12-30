@@ -43,6 +43,7 @@ type route struct {
 	kind      routeKind
 	url       string // copyable address; "" for offline, a still-starting tunnel, or a foreign one
 	auth      bool   // publish (caddy) route behind shared basic-auth
+	ipURL     string // routeLAN shown by NAME only (kata fxss): the same service by IP, for the QR overlay's second code; "" otherwise. url (what c copies) is unchanged
 	needsMDNS bool   // LAN route shown by NAME with no mDNS responder answering (lan.addressing mdns, kata 8tvd): the name needs avahi/Bonjour
 	needsDNS  bool   // tailnet serve route shown by NAME while addressing is IP (kata 690y): the name must resolve (MagicDNS or a hosts entry)
 	served    bool   // tailnet route provenance: true = via `tailscale serve`, false = via a wide/tailnet-IP bind
@@ -108,6 +109,16 @@ type lanInfo struct {
 	answered bool                 // a responder vouched for name
 }
 
+// lanRoute builds a LAN route for host h; when h is a name rather than the IP
+// the row is for, it also carries the IP URL (kata fxss).
+func lanRoute(h, ip string, port int, needsMDNS bool) route {
+	r := route{kind: routeLAN, url: addressFor(h, port), needsMDNS: needsMDNS}
+	if h != ip {
+		r.ipURL = addressFor(ip, port)
+	}
+	return r
+}
+
 // routesFor derives the ordered route list for one service from its live
 // state. Routes are built ADDITIVELY, narrow -> wide, matching the fixed
 // on-screen order from the th05 design (§2): localhost, LAN, tailnet, ts.net,
@@ -145,10 +156,10 @@ func routesFor(s serviceState) []route {
 		switch {
 		case s.bindScope == portscan.ScopeLAN && s.bindHost != "":
 			h, hint := s.lan.mode.LANURLHost(s.bindHost, s.lan.ip, s.lan.name, s.lan.answered)
-			routes = append(routes, route{kind: routeLAN, url: addressFor(h, s.port), needsMDNS: hint})
+			routes = append(routes, lanRoute(h, s.bindHost, s.port, hint))
 		case s.bindScope == portscan.ScopeWildcard && s.lan.ip != "" && s.lan.mode != config.LANOff:
 			h, hint := s.lan.mode.LANURLHost(s.lan.ip, s.lan.ip, s.lan.name, s.lan.answered)
-			routes = append(routes, route{kind: routeLAN, url: addressFor(h, s.port), needsMDNS: hint})
+			routes = append(routes, lanRoute(h, s.lan.ip, s.port, hint))
 		}
 	}
 

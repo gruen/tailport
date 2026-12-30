@@ -43,3 +43,9 @@ jobs:
         # internal/portscan (parseLsof fixtures + the real-lsof List() smoke
         # test) actually execute -- the whole reason this job exists.
         run: go test ./...
+
+      - name: live LAN name (scutil)
+        # Verbose so the log shows whether the real-scutil check (kata 8tvd)
+        # PASSED or SKIPPED (a runner with no LocalHostName skips it), plus
+        # the LAN address and name it found.
+        run: go test -count=1 -v -run 'TestLiveDarwinName' ./internal/lanaddr/

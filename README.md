@@ -198,7 +198,7 @@ session-only toggle that resets to port order on restart.
 | `s` | Sort the list by port number or name — toggle (session-only) |
 | `/` | Filter by port number, process, or label (fuzzy) |
 | `r` | Refresh the port list and serve status |
-| `Q` | Show a QR code of the selected **route's** URL (exactly what `c` copies) so a phone can open it; `esc`/`Q`/`q` close it. Localhost and tailnet-only routes get a reachability hint; a too-small terminal shows the URL and the size to enlarge to |
+| `Q` | Show a QR code of the selected **route's** URL (exactly what `c` copies) so a phone can open it; `esc`/`Q`/`q` close it. Localhost, LAN and tailnet-only routes get a reachability hint; a LAN row shown by `.local` name shows two codes side by side, by name and by IP, each labeled (narrow terminals fall back to the name code with both labeled URLs under it); a too-small terminal shows the URL and the size to enlarge to |
 | `h` | Show/hide the bottom-bar keybinding legend |
 | `?` | Toggle the full help overlay |
 | `q` / `ctrl+c` | Quit |
